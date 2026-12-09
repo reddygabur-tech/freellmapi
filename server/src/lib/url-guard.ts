@@ -34,6 +34,14 @@ import net from 'node:net';
 // dispatcher is the follow-up hardening step; the always-blocked classes
 // above are also re-checked at request time (proxyFetch) which narrows the
 // window to deliberate rebinding rather than casual misuse.
+//
+// Caller-supplied URLs (an image_url in a chat request) are NOT admin
+// configuration: anyone holding an inference credential (client-profile key,
+// URL token) controls them. They get the strict policy in
+// resolveCallerSuppliedUrl instead: only public addresses, whatever
+// FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS says, and the vetted addresses are
+// returned so the fetch can connect to exactly those (pinnedLookup), closing
+// the DNS-rebinding gap above for that path.
 
 export type AddressClass = 'metadata' | 'link-local' | 'loopback' | 'private' | 'public';
 
@@ -281,4 +289,104 @@ export async function assertProviderUrlAllowed(rawUrl: string): Promise<void> {
   if (!verdict.allowed) {
     throw new Error(`Custom provider URL blocked: ${verdict.reason}`);
   }
+}
+
+export type CallerUrlAssessment =
+  | { allowed: true; addresses: string[] }
+  | { allowed: false; reason: string };
+
+/**
+ * Strict policy for URLs chosen by an inference caller rather than the
+ * operator (image_url content blocks). Loopback, private, CGNAT, ULA,
+ * link-local and metadata addresses are always refused, independent of
+ * FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS. Every resolved address must be public;
+ * unresolvable hosts are refused. On success the vetted addresses are returned
+ * so the caller can pin the connection to them (see pinnedLookup) instead of
+ * letting the fetch resolve the name again.
+ */
+export async function resolveCallerSuppliedUrl(
+  rawUrl: string,
+  opts: Pick<AssessOptions, 'resolve'> = {},
+): Promise<CallerUrlAssessment> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { allowed: false, reason: 'not a valid URL' };
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { allowed: false, reason: `unsupported protocol ${url.protocol.replace(/:$/, '')}` };
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (!hostname) return { allowed: false, reason: 'missing host' };
+  if (METADATA_HOSTNAMES.has(hostname)) {
+    return { allowed: false, reason: 'cloud metadata endpoints are not reachable' };
+  }
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+    return { allowed: false, reason: 'loopback hosts are not reachable from caller-supplied URLs' };
+  }
+
+  let addresses: string[];
+  if (net.isIP(hostname)) {
+    addresses = [hostname];
+  } else {
+    try {
+      addresses = await (opts.resolve ?? defaultResolve)(hostname);
+    } catch {
+      addresses = [];
+    }
+    if (addresses.length === 0) {
+      return { allowed: false, reason: `could not resolve ${hostname}, so its address could not be checked` };
+    }
+  }
+
+  for (const address of addresses) {
+    if (!net.isIP(address)) {
+      return { allowed: false, reason: `resolved to an invalid address (${address})` };
+    }
+    const cls = classifyIp(address);
+    if (cls !== 'public') {
+      return { allowed: false, reason: `resolves to a ${cls} address (${address})` };
+    }
+  }
+  return { allowed: true, addresses };
+}
+
+type LookupAddress = { address: string; family: number };
+type LookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | LookupAddress[],
+  family?: number,
+) => void;
+
+/**
+ * A `net.connect`-compatible lookup that only ever answers with the given,
+ * already-vetted addresses. Passed to an undici Agent's `connect.lookup` so the
+ * socket goes to the address that was checked, never to a fresh DNS answer.
+ */
+export function pinnedLookup(addresses: readonly string[]) {
+  const vetted: LookupAddress[] = addresses
+    .map(address => ({ address, family: net.isIP(address) }))
+    .filter(a => a.family === 4 || a.family === 6);
+  return (
+    hostname: string,
+    options: number | { family?: number | string; all?: boolean } | LookupCallback,
+    callback?: LookupCallback,
+  ): void => {
+    let cb = callback;
+    let opts: { family?: number | string; all?: boolean } = {};
+    if (typeof options === 'function') cb = options;
+    else if (typeof options === 'number') opts = { family: options };
+    else if (options) opts = options;
+    const family = opts.family === 'IPv4' ? 4 : opts.family === 'IPv6' ? 6 : Number(opts.family) || 0;
+    const matches = family ? vetted.filter(a => a.family === family) : vetted;
+    if (matches.length === 0) {
+      const err: NodeJS.ErrnoException = new Error(`no vetted address for ${hostname}`);
+      err.code = 'ENOTFOUND';
+      cb!(err, opts.all ? [] : '', undefined);
+      return;
+    }
+    if (opts.all) cb!(null, matches);
+    else cb!(null, matches[0].address, matches[0].family);
+  };
 }

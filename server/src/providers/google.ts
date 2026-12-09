@@ -10,7 +10,7 @@ import type {
 import { BaseProvider, providerHttpError, type CompletionOptions, type KeyValidationResult } from './base.js';
 import { contentToString } from '../lib/content.js';
 import { proxyFetch } from '../lib/proxy.js';
-import { assessProviderUrl } from '../lib/url-guard.js';
+import { pinnedLookup, resolveCallerSuppliedUrl } from '../lib/url-guard.js';
 import { recordQuotaObservationsFromResponse, type QuotaObservationContext } from '../services/provider-quota.js';
 import { providerTimeoutMs, streamStallTimeoutMs } from '../lib/provider-timeout.js';
 import { sanitizeForGemini } from '../lib/gemini-wire.js';
@@ -346,28 +346,81 @@ function extractImageUrl(block: unknown): string | undefined {
 const MAX_IMAGE_REDIRECTS = 3;
 const IMAGE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-// Fetch a caller-supplied image URL with the same address policy custom
-// providers get (#1881): every hop, the first URL and each redirect target, is
-// classified before it is requested, so an image URL (or a public host that
-// redirects) cannot reach cloud metadata or link-local addresses, or private
-// ones when FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set. Redirects are followed
-// by hand for that reason, a few hops at most, since image hosts and CDNs often
-// redirect. Returns null when blocked or failed.
-async function fetchImageChecked(rawUrl: string): Promise<Response | null> {
+// Lazy for the same reason proxy.ts lazy-loads undici: a top-level import runs
+// its web init, which throws on some Node 20.x builds.
+async function pinnedAgent(addresses: string[]): Promise<{ dispatcher: unknown; close: () => void }> {
+  const { Agent } = await import('undici');
+  const agent = new Agent({ connect: { lookup: pinnedLookup(addresses) as never } });
+  return { dispatcher: agent, close: () => { agent.destroy().catch(() => {}); } };
+}
+
+const IMAGE_SIGNATURES: Array<{ mimeType: string; test: (b: Buffer) => boolean }> = [
+  { mimeType: 'image/png', test: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  { mimeType: 'image/jpeg', test: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { mimeType: 'image/gif', test: b => b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1')) },
+  { mimeType: 'image/webp', test: b => b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP' },
+];
+
+// Only image bytes are inlined: an image/* content type, or, for hosts that
+// send none or a generic octet-stream, a recognised image signature. Anything
+// else (HTML, JSON, text) is dropped so a fetched page is never handed to the
+// model to transcribe.
+function imageMimeType(contentType: string | null, buf: Buffer): string | null {
+  const declared = contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (/^image\/[a-z0-9.+-]+$/.test(declared)) return declared;
+  if (declared && declared !== 'application/octet-stream') return null;
+  return IMAGE_SIGNATURES.find(sig => sig.test(buf))?.mimeType ?? null;
+}
+
+// Fetch a caller-supplied image URL. These URLs come from whoever holds an
+// inference credential (client-profile key, URL token), not from the operator,
+// so they get the strict caller policy rather than the custom-provider one:
+// every hop, the first URL and each redirect target, must resolve only to
+// public addresses (loopback, private, CGNAT, ULA, link-local and metadata are
+// always refused, whatever FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS says), and a
+// direct connection is pinned to the addresses that were checked so a second
+// DNS answer cannot rebind it. Redirects are followed by hand for that reason,
+// a few hops at most, since image hosts and CDNs often redirect. Returns null
+// when blocked, failed, too large or not an image.
+async function fetchImageChecked(rawUrl: string): Promise<{ mimeType: string; data: string } | null> {
   let url = rawUrl;
   const signal = AbortSignal.timeout(30_000);
   for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
-    if (!(await assessProviderUrl(url)).allowed) return null;
-    // 30s cap so a stalled image host cannot hang the whole request;
-    // classified as `image` for triage.
-    const res = await proxyFetch(url, { signal, redirect: 'manual' }, 'google', 'image', 30_000);
-    if (!IMAGE_REDIRECT_STATUSES.has(res.status)) return res;
-    const location = res.headers.get('location');
-    if (!location) return null;
+    const verdict = await resolveCallerSuppliedUrl(url);
+    if (!verdict.allowed) return null;
+    const agent = await pinnedAgent(verdict.addresses);
     try {
-      url = new URL(location, url).href;
-    } catch {
-      return null;
+      // 30s cap so a stalled image host cannot hang the whole request;
+      // classified as `image` for triage.
+      const res = await proxyFetch(url, { signal, redirect: 'manual' }, 'google', 'image', 30_000,
+        { directDispatcher: agent.dispatcher });
+      if (IMAGE_REDIRECT_STATUSES.has(res.status)) {
+        await res.body?.cancel().catch(() => {});
+        const location = res.headers.get('location');
+        if (!location) return null;
+        try {
+          url = new URL(location, url).href;
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
+      const mimeType = imageMimeType(res.headers.get('content-type'), buf);
+      if (!mimeType) return null;
+      return { mimeType, data: buf.toString('base64') };
+    } finally {
+      agent.close();
     }
   }
   return null;
@@ -390,14 +443,7 @@ async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; da
   }
   if (/^https?:\/\//i.test(url)) {
     try {
-      const res = await fetchImageChecked(url);
-      if (!res || !res.ok) return null;
-      const declared = Number(res.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) return null;
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
-      const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
-      return { mimeType, data: buf.toString('base64') };
+      return await fetchImageChecked(url);
     } catch {
       return null;
     }
