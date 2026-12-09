@@ -1,5 +1,8 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it, expect, afterEach } from 'vitest';
-import { classifyIp, assessProviderUrl, assertProviderUrlAllowed, isLoopbackOrPrivateUrl, isLoopbackOrPrivateHostname } from '../../lib/url-guard.js';
+import { Agent, fetch as undiciFetch } from 'undici';
+import { classifyIp, assessProviderUrl, assertProviderUrlAllowed, isLoopbackOrPrivateUrl, isLoopbackOrPrivateHostname, resolveCallerSuppliedUrl, pinnedLookup } from '../../lib/url-guard.js';
 
 // SSRF guard for user-supplied custom-provider base URLs (#440). Metadata and
 // link-local targets must never be reachable; loopback/private stay allowed by
@@ -249,5 +252,79 @@ describe('isLoopbackOrPrivateHostname (hostname half, used by the proxy router)'
     expect(isLoopbackOrPrivateHostname('notlocalhost')).toBe(false);
     expect(isLoopbackOrPrivateHostname('my-lan-box.local')).toBe(false);
     expect(isLoopbackOrPrivateHostname('')).toBe(false);
+  });
+});
+
+describe('resolveCallerSuppliedUrl (strict policy for caller-supplied URLs)', () => {
+  const resolveTo = (...addrs: string[]) => async () => addrs;
+
+  it.each([
+    'http://127.0.0.1/',
+    'http://10.0.0.5/',
+    'http://172.16.0.1/',
+    'http://192.168.1.10/admin/config',
+    'http://100.64.0.1/',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[::1]/',
+    'http://[fd12::1]/',
+    'http://[fe80::1]/',
+    'http://[::ffff:127.0.0.1]/',
+    'http://0.0.0.0/',
+    'http://localhost/',
+    'http://app.localhost/',
+    'http://metadata.google.internal/',
+    'file:///etc/passwd',
+  ])('refuses %s with FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS unset', async (url) => {
+    delete process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS;
+    expect((await resolveCallerSuppliedUrl(url)).allowed).toBe(false);
+  });
+
+  it('refuses a hostname when any resolved address is not public', async () => {
+    const v = await resolveCallerSuppliedUrl('http://rebind.example/', { resolve: resolveTo('203.0.113.5', '169.254.169.254') });
+    expect(v).toMatchObject({ allowed: false });
+    const p = await resolveCallerSuppliedUrl('http://lan.example/', { resolve: resolveTo('10.0.0.5') });
+    expect(p).toMatchObject({ allowed: false });
+  });
+
+  it('refuses an unresolvable hostname', async () => {
+    const v = await resolveCallerSuppliedUrl('http://nowhere.example/', { resolve: async () => { throw new Error('ENOTFOUND'); } });
+    expect(v.allowed).toBe(false);
+  });
+
+  it('allows a public host and returns the vetted addresses', async () => {
+    const v = await resolveCallerSuppliedUrl('https://images.example/cat.png', { resolve: resolveTo('203.0.113.5', '2001:db8::1') });
+    expect(v).toEqual({ allowed: true, addresses: ['203.0.113.5', '2001:db8::1'] });
+    expect(await resolveCallerSuppliedUrl('http://198.51.100.7/x.png')).toEqual({ allowed: true, addresses: ['198.51.100.7'] });
+  });
+});
+
+describe('pinnedLookup', () => {
+  it('answers only with the vetted addresses, filtered by family', () => {
+    const lookup = pinnedLookup(['203.0.113.5', '2001:db8::1']);
+    lookup('anything.example', { all: true }, (err, addrs) => {
+      expect(err).toBeNull();
+      expect(addrs).toEqual([{ address: '203.0.113.5', family: 4 }, { address: '2001:db8::1', family: 6 }]);
+    });
+    lookup('anything.example', { family: 6 }, (err, addr, family) => {
+      expect(err).toBeNull();
+      expect([addr, family]).toEqual(['2001:db8::1', 6]);
+    });
+    lookup('anything.example', 4, (err, addr) => expect(addr).toBe('203.0.113.5'));
+    pinnedLookup(['203.0.113.5'])('x', { family: 6 }, (err) => expect(err?.code).toBe('ENOTFOUND'));
+  });
+
+  it('makes an undici Agent connect to the pinned address instead of resolving the hostname', async () => {
+    const server = http.createServer((_req, res) => res.end('pinned'));
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    const agent = new Agent({ connect: { lookup: pinnedLookup(['127.0.0.1']) as never } });
+    try {
+      // .invalid never resolves (RFC 6761), so success proves the pinned lookup was used.
+      const res = await undiciFetch(`http://pinned-host.invalid:${port}/`, { dispatcher: agent });
+      expect(await res.text()).toBe('pinned');
+    } finally {
+      await agent.close();
+      await new Promise<void>(r => server.close(() => r()));
+    }
   });
 });

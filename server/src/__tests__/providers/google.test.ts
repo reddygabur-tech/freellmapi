@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GoogleProvider } from '../../providers/google.js';
 import { isStreamTruncatedError } from '../../lib/error-classify.js';
@@ -69,8 +70,8 @@ describe('GoogleProvider', () => {
     expect(parts).toContainEqual({ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } });
   });
 
-  // #1881: caller-supplied image URLs get the custom-provider address policy,
-  // on the first URL and on every redirect hop.
+  // #1881: caller-supplied image URLs are checked on the first URL and on
+  // every redirect hop, under the strict caller policy (public addresses only).
   describe('image URL fetches (#1881)', () => {
     const geminiOk = () => new Response(JSON.stringify({
       candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
@@ -130,6 +131,79 @@ describe('GoogleProvider', () => {
       const { seen, parts } = await send('http://203.0.113.5/a', () => redirect(`http://203.0.113.5/r${++n}`));
       expect(seen.length).toBe(4);
       expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    // Caller-supplied URLs never reach loopback or private addresses, even
+    // with FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS unset.
+    it.each([
+      'http://127.0.0.1/',
+      'http://127.0.0.1:9090/',
+      'http://10.0.0.5/',
+      'http://192.168.1.10/admin/config',
+      'http://100.64.0.1/',
+      'http://[::1]/',
+      'http://[fd12::1]/',
+      'http://localhost:8080/',
+    ])('never requests %s with the private-URL flag unset', async (url) => {
+      delete process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS;
+      const { seen, parts } = await send(url, png);
+      expect(seen).toEqual([]);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('does not follow a redirect from a public host to a loopback address', async () => {
+      const { seen, parts } = await send('http://203.0.113.5/cat.png', (u) =>
+        u.startsWith('http://203.0.113.5') ? redirect('http://127.0.0.1:9090/') : png());
+      expect(seen).toEqual(['http://203.0.113.5/cat.png']);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('refuses a hostname when any resolved address is metadata (DNS rebinding)', async () => {
+      const lookup = vi.spyOn(dns.promises, 'lookup').mockResolvedValue([
+        { address: '203.0.113.5', family: 4 },
+        { address: '169.254.169.254', family: 4 },
+      ] as any);
+      try {
+        const { seen, parts } = await send('http://rebind.attacker.example/cat.png', png);
+        expect(seen).toEqual([]);
+        expect(parts.some((p: any) => p.inlineData)).toBe(false);
+      } finally {
+        lookup.mockRestore();
+      }
+    });
+
+    it('pins the direct connection to the vetted addresses', async () => {
+      const lookup = vi.spyOn(dns.promises, 'lookup').mockResolvedValue([
+        { address: '203.0.113.5', family: 4 },
+      ] as any);
+      try {
+        const spy = vi.spyOn(global, 'fetch');
+        const { parts } = await send('http://images.example/cat.png', png);
+        expect(parts.some((p: any) => p.inlineData)).toBe(true);
+        const imageCall = spy.mock.calls.find(c => String(c[0]) === 'http://images.example/cat.png')!;
+        expect((imageCall[1] as any).dispatcher).toBeDefined();
+      } finally {
+        lookup.mockRestore();
+      }
+    });
+
+    it('does not inline a non-image response', async () => {
+      const { parts } = await send('http://203.0.113.5/page', () =>
+        new Response('<html>secret</html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('sniffs an image sent as octet-stream', async () => {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0]);
+      const ok = await send('http://203.0.113.5/a', () =>
+        new Response(pngBytes, { status: 200, headers: { 'content-type': 'application/octet-stream' } }));
+      expect(ok.parts).toContainEqual({ inlineData: { mimeType: 'image/png', data: Buffer.from(pngBytes).toString('base64') } });
+    });
+
+    it('rejects an octet-stream body that is not a recognised image', async () => {
+      const bad = await send('http://203.0.113.5/b', () =>
+        new Response('{"secret":1}', { status: 200, headers: { 'content-type': 'application/octet-stream' } }));
+      expect(bad.parts.some((p: any) => p.inlineData)).toBe(false);
     });
 
     it('skips an image whose declared size is over the cap without reading it', async () => {

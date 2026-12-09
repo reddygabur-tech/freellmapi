@@ -823,12 +823,22 @@ function socksFetch(
  */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+export interface ProxyFetchOptions {
+  // undici dispatcher used only when the request goes DIRECT (no proxy or
+  // relay applies). Caller-supplied URLs pass an Agent pinned to the addresses
+  // they already vetted, so the direct connection cannot be rebound to a
+  // different address by a second DNS answer. Proxied requests are resolved by
+  // the proxy the operator chose and keep the proxy's dispatcher.
+  directDispatcher?: unknown;
+}
+
 export async function proxyFetch(
   url: string,
   init?: RequestInit,
   platform?: string,
   requestType: ProxyRequestType = 'unknown',
   timeoutMs?: number,
+  options: ProxyFetchOptions = {},
 ): Promise<Response> {
   try {
     // SSRF guard (#440): 'custom' is the only platform whose target URL is
@@ -848,7 +858,7 @@ export async function proxyFetch(
       init = { ...init, redirect: 'manual' };
     }
 
-    const response = await dispatchFetch(url, init, platform, requestType, timeoutMs);
+    const response = await dispatchFetch(url, init, platform, requestType, timeoutMs, options.directDispatcher);
 
     if (platform === 'custom' && REDIRECT_STATUSES.has(response.status)) {
       const location = response.headers.get('location') ?? 'an unspecified location';
@@ -915,7 +925,11 @@ async function dispatchFetch(
   platform: string | undefined,
   requestType: ProxyRequestType,
   timeoutMs: number | undefined,
+  directDispatcher?: unknown,
 ): Promise<Response> {
+  const directInit = (directDispatcher
+    ? { ...init, dispatcher: directDispatcher }
+    : init) as RequestInit | undefined;
   // #590: a per-key proxy override (set via withKeyProxy around the provider
   // call) takes precedence over the global proxy for THIS request. Empty
   // string (the store default) means "fall back to global".
@@ -949,7 +963,7 @@ async function dispatchFetch(
     if (proxyRequired) {
       throw proxyRequiredError(platform, 'proxy routing disabled or bypassed');
     }
-    return fetch(url, init);
+    return fetch(url, directInit);
   }
 
   if (_proxyMode === 'fetch-relay' && _proxyUrl) {
@@ -964,7 +978,7 @@ async function dispatchFetch(
     if (proxyRequired) {
       throw proxyRequiredError(platform, 'proxy not configured or proxy agent unavailable');
     }
-    return fetch(url, init);
+    return fetch(url, directInit);
   }
 
   // SOCKS proxy → http/https fallback
