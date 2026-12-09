@@ -119,6 +119,10 @@ export function createApp(config?: Config) {
   // above everything below — its whole value is answering before any state or
   // credential is touched.
   app.use(createHostGuard(cfg.allowedHosts));
+  // Loopback-trusted routes (lib/loopback.ts isTrustedLocalRequest) always
+  // require a local Host header, even with the guard above off; ALLOWED_HOSTS
+  // names are accepted there too.
+  app.set('allowed hosts', cfg.allowedHosts);
   const allowedCorsOrigins = new Set([
     ...DEFAULT_DASHBOARD_ORIGINS,
     ...cfg.dashboardOrigins,

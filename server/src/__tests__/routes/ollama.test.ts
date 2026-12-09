@@ -1,6 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Express } from 'express';
+import http from 'node:http';
 import { createApp } from '../../app.js';
+import { loadConfig } from '../../lib/config.js';
 import { getDb, getUnifiedApiKey, initDb, setSetting } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
 import { mintDashboardToken } from '../helpers/auth.js';
@@ -26,6 +28,26 @@ async function request(
   let json: any;
   try { json = JSON.parse(text); } catch { json = null; }
   return { status: response.status, text, body: json, headers: response.headers };
+}
+
+// node:http rather than fetch: fetch does not let a caller set the Host header.
+async function rawRequest(app: Express, method: string, path: string, body: unknown, headers: Record<string, string>) {
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
+  const { port } = server.address() as { port: number };
+  try {
+    return await new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method, path, headers: { 'Content-Type': 'application/json', ...headers } }, res => {
+        let text = '';
+        res.on('data', c => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify(body));
+    });
+  } finally {
+    server.close();
+  }
 }
 
 function seedGroq(): void {
@@ -269,5 +291,29 @@ describe('Ollama emulation', () => {
     });
     expect(dashboard.status).toBe(404);
     expect(dashboard.text).not.toContain('invalid request');
+  });
+
+  // DNS rebinding: a page on evil.example re-resolved to 127.0.0.1 reaches the
+  // loopback socket, but its Host header still names evil.example.
+  it('refuses open-loopback chat from a rebinding Host even with ALLOWED_HOSTS unset', async () => {
+    setSetting('ollama_emulation', 'open-loopback');
+    const probe = { model: 'auto', messages: [] };
+    const evil = await rawRequest(app, 'POST', '/api/chat', probe, { host: 'evil.example:3001' });
+    expect(evil.status).toBe(403);
+    const cross = await rawRequest(app, 'POST', '/api/chat', probe, { host: 'localhost:3001', origin: 'http://evil.example' });
+    expect(cross.status).toBe(403);
+    const local = await rawRequest(app, 'POST', '/api/chat', probe, { host: 'localhost:3001' });
+    expect(local.status).toBe(200);
+  });
+
+  it('fails closed behind TRUST_PROXY when the proxy omits or chains X-Forwarded-For', async () => {
+    setSetting('ollama_emulation', 'open-loopback');
+    const probe = { model: 'auto', messages: [] };
+    const host = { host: 'localhost:3001' };
+    const oneHop = createApp({ ...loadConfig(), trustProxy: 1 });
+    expect((await rawRequest(oneHop, 'POST', '/api/chat', probe, host)).status).toBe(403);
+    expect((await rawRequest(oneHop, 'POST', '/api/chat', probe, { ...host, 'x-forwarded-for': '127.0.0.1' })).status).toBe(200);
+    const twoHops = createApp({ ...loadConfig(), trustProxy: 2 });
+    expect((await rawRequest(twoHops, 'POST', '/api/chat', probe, { ...host, 'x-forwarded-for': '203.0.113.5, 127.0.0.1' })).status).toBe(403);
   });
 });

@@ -18,7 +18,7 @@ import {
   clearReauthFailures,
 } from '../services/auth.js';
 import { setupCodeMatches, clearSetupCode } from '../lib/setup-code.js';
-import { isLoopbackRequest } from '../lib/loopback.js';
+import { isTrustedLocalRequest } from '../lib/loopback.js';
 import { generateResetCode, resetCodeMatches, clearResetCode } from '../lib/reset-code.js';
 
 export const authRouter = Router();
@@ -114,7 +114,12 @@ function bearer(req: Request): string | undefined {
 // socket test is true for the entire internet. So a forwarded hop can never
 // grant locality, but it can withdraw it — the nearest proxy's hop, which is
 // the right-most one, because callers control everything to its left.
-const isLoopbackRemote = (req: Request): boolean => isLoopbackRequest(req);
+//
+// TRUST_PROXY makes that fail closed: the hop at the configured depth must be
+// present and loopback. And because a DNS-rebinding page also arrives on the
+// loopback socket, the request must name a local host and not come from
+// another site (lib/loopback.ts isTrustedLocalRequest).
+const isLocalRemote = (req: Request): boolean => isTrustedLocalRequest(req);
 
 // ── Desktop sign-in (#1399) ───────────────────────────────────────────────
 // The desktop app's account is a hidden machine user with a random password
@@ -127,45 +132,15 @@ const isLoopbackRemote = (req: Request): boolean => isLoopbackRequest(req);
 // Guards, all required:
 //  - FREEAPI_DESKTOP=1: only the desktop embedder sets it; web/Docker installs
 //    keep their login.
-//  - Loopback socket with no remote forwarded hop (isLoopbackRemote), so LAN
-//    access mode and a local reverse proxy never hand out sessions.
-//  - A localhost Host header: a DNS-rebinding page (evil.example resolving to
-//    127.0.0.1) is same-origin to the browser but still sends its own name.
-//  - Not cross-site: another site's page can fire a request at 127.0.0.1, and
-//    Sec-Fetch-Site / Origin say so.
-const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-
-function hostnameOf(hostHeader: string | undefined): string | null {
-  if (!hostHeader) return null;
-  try {
-    return new URL(`http://${hostHeader}`).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-function isCrossSite(req: Request): boolean {
-  const site = req.headers['sec-fetch-site'];
-  if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') return true;
-  const origin = req.headers.origin;
-  if (typeof origin === 'string' && origin !== 'null') {
-    let originHost: string;
-    try {
-      originHost = new URL(origin).hostname.toLowerCase();
-    } catch {
-      return true;
-    }
-    if (!LOCAL_HOSTNAMES.has(originHost)) return true;
-  }
-  return false;
-}
-
+//  - isLocalRemote: a loopback socket with no remote forwarded hop, so LAN
+//    access mode and a local reverse proxy never hand out sessions; a local
+//    Host header, because a DNS-rebinding page (evil.example resolving to
+//    127.0.0.1) is same-origin to the browser but still sends its own name;
+//    and not cross-site, because another site's page can fire a request at
+//    127.0.0.1, and Sec-Fetch-Site / Origin say so.
 export function desktopSignInAllowed(req: Request): boolean {
   if (process.env.FREEAPI_DESKTOP !== '1') return false;
-  if (!isLoopbackRemote(req)) return false;
-  const host = hostnameOf(req.headers.host);
-  if (!host || !LOCAL_HOSTNAMES.has(host)) return false;
-  return !isCrossSite(req);
+  return isLocalRemote(req);
 }
 
 // Has the dashboard been set up yet, and is this caller authenticated?
@@ -202,7 +177,7 @@ authRouter.post('/setup', (req: Request, res: Response) => {
   // claim the dashboard without any code. A remote caller must present the
   // one-time setup code logged at boot, so an exposed fresh install can't be
   // claimed by a stranger who finds it first.
-  if (!isLoopbackRemote(req) && !setupCodeMatches((req.body ?? {}).setupCode)) {
+  if (!isLocalRemote(req) && !setupCodeMatches((req.body ?? {}).setupCode)) {
     res.status(403).json({
       error: {
         message: 'A setup code is required to create the first account from a remote device. ' +

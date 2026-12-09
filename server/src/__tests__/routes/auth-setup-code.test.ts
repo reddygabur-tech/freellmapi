@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import http from 'node:http';
 import express, { type Express } from 'express';
 import { authRouter } from '../../routes/auth.js';
 import { initDb, getDb } from '../../db/index.js';
@@ -33,6 +34,27 @@ async function postSetup(app: Express, body: unknown, headers: Record<string, st
   const data = await res.json().catch(() => null);
   server.close();
   return { status: res.status, body: data };
+}
+
+// node:http rather than fetch: the Host header is under test, and fetch does
+// not let a caller set it.
+async function postSetupRaw(app: Express, body: unknown, headers: Record<string, string>) {
+  const server = app.listen(0, '127.0.0.1');
+  if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
+  const { port } = server.address() as { port: number };
+  try {
+    return await new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/auth/setup', headers: { 'Content-Type': 'application/json', ...headers } }, res => {
+        let data = '';
+        res.on('data', c => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: data ? JSON.parse(data) : null }));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify(body));
+    });
+  } finally {
+    server.close();
+  }
 }
 
 const CREDS = { email: 'admin@example.com', password: 'supersecret' };
@@ -133,5 +155,32 @@ describe('First-run setup code gate (FIX 1)', () => {
     const { status, body } = await postSetup(appWithRemote('203.0.113.7'), { email: 'second@example.com', password: 'supersecret', setupCode: getSetupCode() ?? 'x' });
     expect(status).toBe(409);
     expect(body.error.type).toBe('setup_complete');
+  });
+
+  // DNS rebinding: the loopback exemption must not apply to a page whose Host
+  // names another site, even with ALLOWED_HOSTS unset.
+  it('requires the code for a loopback request with a rebinding Host header', async () => {
+    const evil = await postSetupRaw(appWithRemote('127.0.0.1'), CREDS, { host: 'evil.example:3001' });
+    expect(evil.status).toBe(403);
+    expect(evil.body.error.type).toBe('setup_code_required');
+    const count = (getDb().prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c;
+    expect(count).toBe(0);
+
+    const local = await postSetupRaw(appWithRemote('127.0.0.1'), CREDS, { host: 'localhost:3001' });
+    expect(local.status).toBe(201);
+  });
+
+  it('requires the code for a cross-site page on localhost', async () => {
+    const res = await postSetupRaw(appWithRemote('127.0.0.1'), CREDS, { host: 'localhost:3001', 'sec-fetch-site': 'cross-site' });
+    expect(res.status).toBe(403);
+  });
+
+  // TRUST_PROXY=1 says a proxy sits in front: a loopback socket with no
+  // forwarded hop is that proxy dropping the header, not a local browser.
+  it('requires the code behind TRUST_PROXY when X-Forwarded-For is missing', async () => {
+    const app = appWithRemote('127.0.0.1');
+    app.set('trust proxy', 1);
+    expect((await postSetupRaw(app, CREDS, { host: 'localhost:3001' })).status).toBe(403);
+    expect((await postSetupRaw(app, CREDS, { host: 'localhost:3001', 'x-forwarded-for': '127.0.0.1' })).status).toBe(201);
   });
 });

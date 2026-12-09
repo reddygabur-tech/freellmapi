@@ -35,7 +35,7 @@ import type { Db } from '../db/types.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import { parseModelScope } from '../lib/model-scope.js';
 import { KEY_PROXY_URL_ERROR, KEY_PROXY_URL_MAX, decryptProxyUrl, encryptProxyUrl, isValidKeyProxyUrl, maskProxyUrl } from '../lib/key-proxy.js';
-import { isLoopbackRequest } from '../lib/loopback.js';
+import { isTrustedLocalRequest } from '../lib/loopback.js';
 
 export const keysRouter = Router();
 
@@ -595,8 +595,10 @@ keysRouter.delete('/:id/cooldowns/checkin', (req: Request, res: Response) => {
 // Is the caller connecting from this machine? The socket peer decides, and a
 // same-host reverse proxy's own X-Forwarded-For hop can withdraw locality but
 // never grant it (lib/loopback.ts, #1884). Reading the socket alone made every
-// request through such a proxy look local.
-const isLoopbackRemote = (req: Request): boolean => isLoopbackRequest(req);
+// request through such a proxy look local. Behind TRUST_PROXY the forwarded
+// hop is required, and the Host/Origin must be local so a DNS-rebinding page
+// does not count.
+const isLocalRemote = (req: Request): boolean => isTrustedLocalRequest(req);
 
 // #786: the desktop build has no user-set password (its machine user's password
 // is random and never shown), so re-verification would lock desktop users out of
@@ -606,7 +608,7 @@ const isLoopbackRemote = (req: Request): boolean => isLoopbackRequest(req);
 // bind 0.0.0.0 through its LAN-access toggle, and a remote viewer on that LAN
 // still has to prove the password before it can lift a key.
 function skipsReauth(req: Request): boolean {
-  return process.env.FREEAPI_DESKTOP === '1' && isLoopbackRemote(req);
+  return process.env.FREEAPI_DESKTOP === '1' && isLocalRemote(req);
 }
 
 // Re-verify the dashboard password for a plaintext-key endpoint (export,
