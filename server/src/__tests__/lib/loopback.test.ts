@@ -82,6 +82,14 @@ describe('isLoopbackRequest with TRUST_PROXY', () => {
     // Every address trusted: the real client is unknown.
     expect(isLoopbackRequest(withApp('127.0.0.1', '127.0.0.1'))).toBe(false);
   });
+  it('fails closed when the loopback socket is not a listed proxy', () => {
+    const app = express();
+    app.set('trust proxy', ['10.0.0.0/8']);
+    const withApp = (forwarded?: string) => ({ ...req('127.0.0.1', forwarded), app });
+    expect(isLoopbackRequest(withApp('203.0.113.5'))).toBe(false);
+    expect(isLoopbackRequest(withApp('127.0.0.1'))).toBe(false);
+    expect(isLoopbackRequest(withApp())).toBe(false);
+  });
   it('keeps a direct local request local when TRUST_PROXY is unset', () => {
     expect(isLoopbackRequest(req('127.0.0.1'), false)).toBe(true);
     expect(isLoopbackRequest({ ...req('127.0.0.1'), app: express() })).toBe(true);

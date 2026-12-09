@@ -61,7 +61,10 @@ const trustedClientAddress = (
   const hops = raw.split(',').map((hop) => hop.trim());
   if (hops.some((hop) => hop === '')) return null;
   const chain = [socketAddress, ...hops.reverse()];
-  for (let i = 0; i < chain.length; i++) {
+  // The socket must be a configured proxy: an unlisted local proxy that sends
+  // X-Forwarded-For would otherwise be named as the (loopback) client.
+  if (!trust(chain[0], 0)) return null;
+  for (let i = 1; i < chain.length; i++) {
     if (!trust(chain[i], i)) return chain[i];
   }
   // TRUST_PROXY=true trusts every hop, so Express names the left-most entry,
