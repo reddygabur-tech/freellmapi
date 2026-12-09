@@ -5,7 +5,7 @@ import type {
   ChatMessage,
   ChatToolDefinition,
 } from '@freellmapi/shared/types.js';
-import { isLoopbackRequest } from '../lib/loopback.js';
+import { isLoopbackRequest, isTrustedLocalRequest } from '../lib/loopback.js';
 import { getSetting, getUnifiedApiKey } from '../db/index.js';
 import { buildModelListing } from '../services/model-listing.js';
 import { extractApiToken, timingSafeStringEqual } from './proxy.js';
@@ -35,7 +35,9 @@ function authorize(req: Request, res: Response): boolean {
     return false;
   }
   if (mode === 'open-loopback') {
-    if (isLoopback(req)) return true;
+    // Loopback alone is not enough: a DNS-rebinding page also arrives from
+    // 127.0.0.1, so the Host and Origin must be local too.
+    if (isTrustedLocalRequest(req)) return true;
     res.status(403).json({
       error: 'Ollama open-loopback mode only accepts connections from this machine',
     });
