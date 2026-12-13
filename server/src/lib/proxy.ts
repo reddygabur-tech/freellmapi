@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { getSetting } from '../db/index.js';
 import { decrypt, encrypt } from './crypto.js';
-import { assertProviderUrlAllowed, isLoopbackOrPrivateHostname } from './url-guard.js';
+import { isLoopbackOrPrivateHostname, pinnedLookup, resolveProviderUrl } from './url-guard.js';
 import type { ProxyMode } from '@freellmapi/shared/types.js';
 
 // #590 (per-key proxy): the SAME provider may be reached through different
@@ -34,6 +34,12 @@ let _socksAgentCtor: Ctor<unknown> | null = null;
 async function loadHttpProxyAgent(): Promise<Ctor<unknown>> {
   if (!_proxyAgentCtor) _proxyAgentCtor = (await import('undici')).ProxyAgent as unknown as Ctor<unknown>;
   return _proxyAgentCtor;
+}
+let _agentCtor: Ctor<{ close(): Promise<void> }> | null = null;
+
+async function loadAgent(): Promise<Ctor<{ close(): Promise<void> }>> {
+  if (!_agentCtor) _agentCtor = (await import('undici')).Agent as unknown as Ctor<{ close(): Promise<void> }>;
+  return _agentCtor;
 }
 async function loadSocksAgent(): Promise<Ctor<unknown>> {
   if (!_socksAgentCtor) _socksAgentCtor = (await import('socks-proxy-agent')).SocksProxyAgent as unknown as Ctor<unknown>;
@@ -832,6 +838,33 @@ export interface ProxyFetchOptions {
   directDispatcher?: unknown;
 }
 
+// Direct-connection Agents for custom providers, each pinned to one set of
+// vetted addresses. Keyed by that set so keep-alive connections are reused
+// across requests to an unchanged host; a DNS change yields a new key, and so
+// a new Agent, only after the new answer has passed the guard.
+const PINNED_AGENT_CACHE_MAX = 32;
+const pinnedAgents = new Map<string, { close(): Promise<void> }>();
+
+async function pinnedProviderDispatcher(addresses: string[]): Promise<unknown> {
+  const key = addresses.join(',');
+  const hit = pinnedAgents.get(key);
+  if (hit) {
+    pinnedAgents.delete(key);
+    pinnedAgents.set(key, hit);
+    return hit;
+  }
+  const AgentCtor = await loadAgent();
+  const agent = new AgentCtor({ connect: { lookup: pinnedLookup(addresses) } });
+  pinnedAgents.set(key, agent);
+  if (pinnedAgents.size > PINNED_AGENT_CACHE_MAX) {
+    const [oldestKey, oldest] = pinnedAgents.entries().next().value!;
+    pinnedAgents.delete(oldestKey);
+    // close() lets in-flight requests finish before the sockets go.
+    oldest.close().catch(() => {});
+  }
+  return agent;
+}
+
 export async function proxyFetch(
   url: string,
   init?: RequestInit,
@@ -846,8 +879,18 @@ export async function proxyFetch(
     // every request — a URL saved before the guard existed, edited in the DB,
     // or whose DNS now points somewhere blocked still can't reach cloud
     // metadata / link-local addresses.
+    let directDispatcher = options.directDispatcher;
     if (platform === 'custom') {
-      await assertProviderUrlAllowed(url);
+      const verdict = await resolveProviderUrl(url);
+      if (!verdict.allowed) throw new Error(`Custom provider URL blocked: ${verdict.reason}`);
+      // DNS rebinding: a direct connection is pinned to the addresses just
+      // checked, so fetch() never resolves the hostname a second time and a
+      // hostile DNS server cannot swap in a blocked address after the check.
+      // IP literals involve no DNS. Proxied requests keep the proxy's
+      // dispatcher (the operator's proxy resolves the name).
+      if (!directDispatcher && !verdict.isIpLiteral) {
+        directDispatcher = await pinnedProviderDispatcher(verdict.addresses);
+      }
       // Redirects are never followed for custom providers: fetch()'s default
       // 'follow' would re-request the Location target WITHOUT re-running the
       // guard above, so a public base_url answering 302 → an internal or
@@ -858,7 +901,7 @@ export async function proxyFetch(
       init = { ...init, redirect: 'manual' };
     }
 
-    const response = await dispatchFetch(url, init, platform, requestType, timeoutMs, options.directDispatcher);
+    const response = await dispatchFetch(url, init, platform, requestType, timeoutMs, directDispatcher);
 
     if (platform === 'custom' && REDIRECT_STATUSES.has(response.status)) {
       const location = response.headers.get('location') ?? 'an unspecified location';

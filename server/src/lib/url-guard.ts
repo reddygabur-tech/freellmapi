@@ -28,12 +28,13 @@ import net from 'node:net';
 // guard, so a public base_url answering 302 → an internal address would
 // otherwise defeat every check in this file.
 //
-// Known limitation: hostnames are resolved and classified here, but the
-// actual fetch re-resolves DNS, so a hostile authoritative DNS server could
-// still rebind between check and use. Pinning the resolved address into the
-// dispatcher is the follow-up hardening step; the always-blocked classes
-// above are also re-checked at request time (proxyFetch) which narrows the
-// window to deliberate rebinding rather than casual misuse.
+// DNS rebinding: proxyFetch resolves a custom provider's hostname once per
+// request with resolveProviderUrl, classifies every address, and pins a direct
+// connection to exactly those addresses (pinnedLookup), so the fetch never
+// re-resolves the name and a hostile authoritative DNS server cannot answer
+// the check with a public address and the connection with a blocked one.
+// Requests routed through an operator-configured proxy are resolved by that
+// proxy.
 //
 // Caller-supplied URLs (an image_url in a chat request) are NOT admin
 // configuration: anyone holding an inference credential (client-profile key,
@@ -216,11 +217,18 @@ function blockPrivateEnabled(): boolean {
   return /^(1|true|yes)$/i.test(process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS ?? '');
 }
 
+export type ProviderUrlResolution =
+  | { allowed: true; addresses: string[]; isIpLiteral: boolean }
+  | { allowed: false; reason: string };
+
 /**
- * Assess whether an outbound custom-provider URL is safe to contact.
- * Never throws on malformed input — a bad URL comes back as {allowed: false}.
+ * Resolve an outbound custom-provider URL once and classify every address.
+ * On success the vetted addresses are returned so the request can be pinned to
+ * them (see pinnedLookup) instead of letting the fetch resolve the name again.
+ * `addresses` is empty only for an unresolved host under `allowUnresolved`.
+ * Never throws on malformed input.
  */
-export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}): Promise<UrlAssessment> {
+export async function resolveProviderUrl(rawUrl: string, opts: AssessOptions = {}): Promise<ProviderUrlResolution> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -243,24 +251,31 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
     return { allowed: false, reason: 'cloud metadata endpoints are not reachable through custom providers' };
   }
 
+  const isIpLiteral = net.isIP(hostname) !== 0;
   let addresses: string[];
-  if (net.isIP(hostname)) {
+  if (isIpLiteral) {
     addresses = [hostname];
   } else {
     try {
-      addresses = await (opts.resolve ?? defaultResolve)(hostname);
+      // Resolve the name as written: a trailing dot marks it absolute, so no
+      // DNS search suffix can turn it into another host than fetch() would hit.
+      const lookupName = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      addresses = await (opts.resolve ?? defaultResolve)(lookupName);
     } catch {
       addresses = [];
     }
     if (addresses.length === 0) {
       return opts.allowUnresolved
-        ? { allowed: true }
+        ? { allowed: true, addresses: [], isIpLiteral }
         : { allowed: false, reason: `could not resolve ${hostname}, so its address could not be checked` };
     }
   }
 
   const blockPrivate = opts.blockPrivate ?? blockPrivateEnabled();
   for (const address of addresses) {
+    if (!net.isIP(address)) {
+      return { allowed: false, reason: `resolved to an invalid address (${address})` };
+    }
     const cls = classifyIp(address);
     if (cls === 'metadata') {
       return { allowed: false, reason: `resolves to a cloud metadata address (${address})` };
@@ -275,7 +290,16 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
       };
     }
   }
-  return { allowed: true };
+  return { allowed: true, addresses, isIpLiteral };
+}
+
+/**
+ * Assess whether an outbound custom-provider URL is safe to contact.
+ * Never throws on malformed input — a bad URL comes back as {allowed: false}.
+ */
+export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}): Promise<UrlAssessment> {
+  const verdict = await resolveProviderUrl(rawUrl, opts);
+  return verdict.allowed ? { allowed: true } : { allowed: false, reason: verdict.reason };
 }
 
 /**

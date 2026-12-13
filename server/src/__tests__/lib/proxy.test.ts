@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'events';
 import http from 'http';
 import https from 'https';
+import dns from 'node:dns';
+import type { AddressInfo } from 'node:net';
 import {
   applyProxyUrl,
   applyProxyMode,
@@ -652,8 +654,10 @@ describe('local and LAN destinations bypass the proxy (#951)', () => {
       return 'proxied';
     }
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    // Direct means no dispatcher was injected either.
-    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeUndefined();
+    // Direct means no proxy dispatcher was injected: none at all, or the
+    // DNS-pinned Agent a custom-provider hostname gets.
+    const dispatcher = (fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher;
+    expect(dispatcher === undefined || dispatcher.constructor?.name === 'Agent').toBe(true);
     return 'direct';
   };
 
@@ -1268,5 +1272,80 @@ describe('fetch failed carries its cause (#1373)', () => {
   it('keeps a bare fetch failed when there is no cause code', async () => {
     vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(new Error('something odd')));
     await expect(proxyFetch('https://api.example.com/v1')).rejects.toThrow(/^fetch failed$/);
+  });
+});
+
+// DNS rebinding (custom providers): the guard's DNS answer is the one the
+// connection uses. A hostile DNS server answering the check with an allowed
+// address and the connection with 169.254.169.254 must not reach metadata.
+describe('custom-provider DNS pinning', () => {
+  const lookupAnswer = (address: string) =>
+    [{ address, family: address.includes(':') ? 6 : 4 }] as unknown as dns.LookupAddress;
+
+  it('connects to the address the guard checked, never a second DNS answer', async () => {
+    const server = http.createServer((_req, res) => res.end('pinned'));
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    // First answer (the guard) is allowed; every later answer is metadata.
+    const promisesLookup = vi.spyOn(dns.promises, 'lookup')
+      .mockResolvedValueOnce(lookupAnswer('127.0.0.1'))
+      .mockResolvedValue(lookupAnswer('169.254.169.254'));
+    const callbackLookup = vi.spyOn(dns, 'lookup').mockImplementation(((
+      _host: string, opts: unknown, cb?: (...args: unknown[]) => void,
+    ) => {
+      const done = (typeof opts === 'function' ? opts : cb) as (...args: unknown[]) => void;
+      const all = typeof opts === 'object' && (opts as { all?: boolean })?.all;
+      if (all) done(null, [{ address: '169.254.169.254', family: 4 }]);
+      else done(null, '169.254.169.254', 4);
+    }) as never);
+    try {
+      // .invalid never resolves for real (RFC 6761): reaching the local server
+      // proves the connection used the pinned guard answer.
+      const res = await proxyFetch(`http://rebind.invalid:${port}/v1/models`, undefined, 'custom', 'models', 5_000);
+      expect(await res.text()).toBe('pinned');
+      expect(promisesLookup).toHaveBeenCalledTimes(1);
+      expect(callbackLookup.mock.calls.some(([host]) => host === 'rebind.invalid')).toBe(false);
+    } finally {
+      await new Promise<void>(r => server.close(() => r()));
+    }
+  });
+
+  it('refuses the request when the guard answer is a metadata address', async () => {
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue(lookupAnswer('169.254.169.254'));
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    await expect(proxyFetch('http://rebind.invalid/v1/models', undefined, 'custom'))
+      .rejects.toThrow(/cloud metadata address/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('pins direct custom-provider requests to an undici Agent', async () => {
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue(lookupAnswer('203.0.113.10'));
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    await proxyFetch('https://llm.example/v1/models', undefined, 'custom');
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher?.constructor?.name).toBe('Agent');
+  });
+
+  it('keeps the operator HTTP proxy dispatcher for proxied custom-provider requests', async () => {
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue(lookupAnswer('203.0.113.10'));
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    applyProxyUrl('http://proxy.example:8080');
+    await proxyFetch('https://llm.example/v1/models', undefined, 'custom');
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher?.constructor?.name).toBe('ProxyAgent');
+  });
+
+  it('leaves IP-literal custom providers and built-in platforms without a pinned dispatcher', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    await proxyFetch('http://93.184.216.34/v1/models', undefined, 'custom');
+    await proxyFetch('https://api.groq.com/openai/v1/models', undefined, 'groq');
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeUndefined();
+    expect((fetchSpy.mock.calls[1]?.[1] as any)?.dispatcher).toBeUndefined();
+  });
+
+  it('honours a caller-supplied direct dispatcher', async () => {
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue(lookupAnswer('203.0.113.10'));
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    const own = { mine: true };
+    await proxyFetch('https://llm.example/v1/models', undefined, 'custom', 'models', undefined, { directDispatcher: own });
+    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBe(own);
   });
 });
