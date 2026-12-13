@@ -294,6 +294,19 @@ describe('GoogleProvider', () => {
         const inlined = contents.flatMap(c => c.parts).filter((p: any) => p.inlineData);
         expect(inlined.length).toBe(4);
       });
+
+      it('charges rejected downloads to the total byte budget', async () => {
+        const seen: string[] = [];
+        const html = () => new Response(new Uint8Array(7 * MB), { status: 200, headers: { 'content-type': 'text/html' } });
+        const urls = Array.from({ length: 6 }, (_, i) => `http://203.0.113.5/page${i}`);
+        const contents = await sendMessages([imageMessage([...urls, 'http://203.0.113.5/last.png'])], (u) => {
+          seen.push(u);
+          return u.endsWith('.png') ? png() : html();
+        });
+        // 4 x 7 MB = 28 MB read, the 5th read exceeds the 4 MB left, then the budget is spent.
+        expect(seen).toEqual(urls.slice(0, 5));
+        expect(contents.flatMap(c => c.parts).some((p: any) => p.inlineData)).toBe(false);
+      });
     });
   });
 

@@ -397,7 +397,9 @@ function imageMimeType(contentType: string | null, buf: Buffer): string | null {
 // when blocked, failed, too large or not an image.
 // Stream a response body, cancelling it as soon as it passes maxBytes so a
 // chunked response without Content-Length is never buffered past the cap.
-async function readBodyCapped(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Buffer | null> {
+// Every byte read is charged to the request budget, even when the body is
+// later rejected (too large, empty, not an image).
+async function readBodyCapped(body: ReadableStream<Uint8Array>, maxBytes: number, budget: ImageFetchBudget): Promise<Buffer | null> {
   const reader = body.getReader();
   const chunks: Buffer[] = [];
   let size = 0;
@@ -406,6 +408,7 @@ async function readBodyCapped(body: ReadableStream<Uint8Array>, maxBytes: number
       const { value, done } = await reader.read();
       if (done) break;
       size += value.length;
+      budget.bytes -= value.length;
       if (size > maxBytes) {
         await reader.cancel().catch(() => {});
         return null;
@@ -418,7 +421,8 @@ async function readBodyCapped(body: ReadableStream<Uint8Array>, maxBytes: number
   return Buffer.concat(chunks, size);
 }
 
-async function fetchImageChecked(rawUrl: string, maxBytes = MAX_IMAGE_BYTES): Promise<{ mimeType: string; data: string; bytes: number } | null> {
+async function fetchImageChecked(rawUrl: string, budget: ImageFetchBudget): Promise<{ mimeType: string; data: string } | null> {
+  const maxBytes = Math.min(MAX_IMAGE_BYTES, budget.bytes);
   let url = rawUrl;
   const signal = AbortSignal.timeout(30_000);
   for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
@@ -450,11 +454,11 @@ async function fetchImageChecked(rawUrl: string, maxBytes = MAX_IMAGE_BYTES): Pr
         await res.body?.cancel().catch(() => {});
         return null;
       }
-      const buf = await readBodyCapped(res.body, maxBytes);
+      const buf = await readBodyCapped(res.body, maxBytes, budget);
       if (!buf || buf.length === 0) return null;
       const mimeType = imageMimeType(res.headers.get('content-type'), buf);
       if (!mimeType) return null;
-      return { mimeType, data: buf.toString('base64'), bytes: buf.length };
+      return { mimeType, data: buf.toString('base64') };
     } finally {
       agent.close();
     }
@@ -481,10 +485,7 @@ async function imageUrlToInlineData(url: string, budget: ImageFetchBudget): Prom
     if (budget.urls <= 0 || budget.bytes <= 0) return null;
     budget.urls--;
     try {
-      const fetched = await fetchImageChecked(url, Math.min(MAX_IMAGE_BYTES, budget.bytes));
-      if (!fetched) return null;
-      budget.bytes -= fetched.bytes;
-      return { mimeType: fetched.mimeType, data: fetched.data };
+      return await fetchImageChecked(url, budget);
     } catch {
       return null;
     }
