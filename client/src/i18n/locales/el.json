@@ -729,6 +729,7 @@
     "capEditHint": "Τα όρια μηδενίζονται την 1η στις 00:00 UTC. Αφήστε κενό για απεριόριστο.",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "Εισαγάγετε τον κωδικό του πίνακα ελέγχου για να αλλάξετε πού αποστέλλονται τα αιτήματα προς τους παρόχους.",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "{requests} αιτήματα, {tokens} tokens αυτόν τον μήνα",

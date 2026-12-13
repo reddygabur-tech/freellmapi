@@ -729,6 +729,7 @@
     "capEditHint": "ସୀମା ପ୍ରତି ମାସର ୧ ତାରିଖରେ ୦୦:୦୦ UTC ରେ ରିସେଟ୍ ହୁଏ। ଅସୀମିତ ପାଇଁ ଖାଲି ରଖନ୍ତୁ।",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "ପ୍ରଦାନକାରୀ ଅନୁରୋଧ କେଉଁଠାକୁ ପଠାଯିବ ତାହା ବଦଳାଇବାକୁ ଆପଣଙ୍କ ଡ୍ୟାସବୋର୍ଡ ପାସୱାର୍ଡ ଦିଅନ୍ତୁ।",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "ଏହି ମାସରେ {requests} ଅନୁରୋଧ, {tokens} ଟୋକେନ୍",

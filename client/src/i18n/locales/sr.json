@@ -729,6 +729,7 @@
     "capEditHint": "Лимити се ресетују 1. у 00:00 UTC. Оставите празно за неограничено.",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "Унесите лозинку контролне табле да бисте променили где се шаљу захтеви добављачима.",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "{requests} захтева, {tokens} токена овог месеца",

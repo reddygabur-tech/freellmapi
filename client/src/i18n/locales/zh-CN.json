@@ -729,6 +729,7 @@
     "capEditHint": "配额在每月 1 日 00:00 UTC 重置。留空表示无限制。",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "请输入仪表盘密码，以更改提供商请求的发送目标。",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "本月 {requests} 次请求，{tokens} tokens",

@@ -729,6 +729,7 @@
     "capEditHint": "मर्यादा दर महिन्याच्या 1 रोजी 00:00 UTC ला रीसेट होतात. अमर्यादसाठी रिकामे ठेवा.",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "प्रदाता विनंत्या कुठे पाठवल्या जातात ते बदलण्यासाठी तुमचा डॅशबोर्ड पासवर्ड टाका.",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "या महिन्यात {requests} विनंत्या, {tokens} टोकन",
