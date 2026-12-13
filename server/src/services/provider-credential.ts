@@ -1,5 +1,6 @@
 import { getDb } from '../db/index.js';
 import { decrypt } from '../lib/crypto.js';
+import { decryptProxyUrl } from '../lib/key-proxy.js';
 import { reserveMonthlyBudget } from './key-budget.js';
 import { cloudflareNeuronsAvailable } from './cloudflare-neurons.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
@@ -10,6 +11,9 @@ export interface ReservedProviderCredential {
   id: number;
   key: string;
   baseUrl: string | null;
+  /** This key's own proxy URL, decrypted; '' when it has none (#590). Callers
+   *  wrap the provider call in withKeyProxy(proxyUrl, ...). */
+  proxyUrl: string;
   release: () => void;
 }
 
@@ -20,6 +24,9 @@ interface KeyRow {
   auth_tag: string;
   base_url: string | null;
   model_scope_json: string | null;
+  proxy_encrypted: string | null;
+  proxy_iv: string | null;
+  proxy_auth_tag: string | null;
 }
 
 /** Select and reserve a credential for the independent embeddings/media routers.
@@ -35,7 +42,7 @@ export function reserveProviderCredential(
   const bound = row.key_id != null;
   const customEndpoint = row.platform === 'custom' && bound;
   const keys = getDb().prepare(`
-    SELECT id, encrypted_key, iv, auth_tag, base_url, model_scope_json FROM api_keys
+    SELECT id, encrypted_key, iv, auth_tag, base_url, model_scope_json, proxy_encrypted, proxy_iv, proxy_auth_tag FROM api_keys
     WHERE ${customEndpoint
       ? "(id = ? OR (platform = 'custom' AND base_url IS NOT NULL AND base_url <> '' AND base_url = (SELECT base_url FROM api_keys WHERE id = ? AND platform = 'custom')))"
       : bound ? 'id = ?' : 'platform = ?'} AND enabled = 1
@@ -70,6 +77,7 @@ export function reserveProviderCredential(
       credential: {
         id: keyRow.id, key,
         baseUrl: keyRow.base_url?.trim().replace(/\/+$/, '') ?? null,
+        proxyUrl: decryptProxyUrl(keyRow),
         release: reservation.release,
       },
       budgetBlocked,

@@ -2,7 +2,7 @@ import { getDb, getSetting, setSetting } from '../db/index.js';
 import { parseRetryAfterMs, parseStatedRetryMs } from '../providers/base.js';
 import { RetryHintTracker } from '../lib/retry-hint.js';
 import { getClientContext } from '../lib/client-context.js';
-import { proxyFetch } from '../lib/proxy.js';
+import { proxyFetch, withKeyProxy } from '../lib/proxy.js';
 import { isSearchPlatform } from '../lib/search-platforms.js';
 import { TAVILY_BASE_URL } from '../providers/tavily.js';
 import { SERPSEARCH_BASE_URL } from '../providers/serpsearch.js';
@@ -712,7 +712,9 @@ export async function runSearch(query: string, opts: SearchOptions = {}): Promis
       attempted++;
       const started = Date.now();
       try {
-        const out = await ADAPTERS[row.platform]!(credential, query, opts, maxResults);
+        // #590: every upstream call this attempt makes leaves through the
+        // key's own proxy when it has one.
+        const out = await withKeyProxy(credential.proxyUrl, () => ADAPTERS[row.platform]!(credential, query, opts, maxResults));
         if (out.results.length === 0) throw new SearchError('upstream returned no valid search hits', 502);
         logSearch(row, credential.id, 'ok', Date.now() - started, out.results.length, clientAgent, null, estTokens);
         // A served search is the evidence the key works, the same as a served

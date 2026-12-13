@@ -6,7 +6,8 @@ import { checkMonthlyBudget, reserveMonthlyBudget, secondsUntilNextMonth } from 
 import { noteBudgetAlerts } from './budget-alerts.js';
 import { markKeyHealthyFromRequest } from './health.js';
 import { getClientContext } from '../lib/client-context.js';
-import { proxyFetch } from '../lib/proxy.js';
+import { proxyFetch, withKeyProxy } from '../lib/proxy.js';
+import { decryptProxyUrl } from '../lib/key-proxy.js';
 
 // Cohere-style rerank over the existing free-tier key pool (#1029). Deliberately
 // narrow first slice: platform='cohere' keys and custom OpenAI-compatible
@@ -37,6 +38,8 @@ interface RerankCandidate {
   platform: string;
   key: string;
   baseUrl: string | null;
+  /** This key's own proxy URL, decrypted; '' when it has none (#590). */
+  proxyUrl: string;
   /** Parsed api_keys.model_scope_json (#657) — null = unscoped, serves any rerank model. */
   scope: Set<string> | null;
 }
@@ -52,13 +55,13 @@ const MAX_DOCUMENTS = 100;
 
 function candidates(): RerankCandidate[] {
   const rows = getDb().prepare(
-    "SELECT id, platform, base_url, encrypted_key, iv, auth_tag, model_scope_json FROM api_keys WHERE enabled = 1 AND status IN ('healthy', 'unknown') AND platform IN ('cohere', 'custom') ORDER BY platform, created_at",
-  ).all() as { id: number; platform: string; base_url: string | null; encrypted_key: string; iv: string; auth_tag: string; model_scope_json: string | null }[];
+    "SELECT id, platform, base_url, encrypted_key, iv, auth_tag, model_scope_json, proxy_encrypted, proxy_iv, proxy_auth_tag FROM api_keys WHERE enabled = 1 AND status IN ('healthy', 'unknown') AND platform IN ('cohere', 'custom') ORDER BY platform, created_at",
+  ).all() as { id: number; platform: string; base_url: string | null; encrypted_key: string; iv: string; auth_tag: string; model_scope_json: string | null; proxy_encrypted?: string | null; proxy_iv?: string | null; proxy_auth_tag?: string | null }[];
   const out: RerankCandidate[] = [];
   for (const row of rows) {
     if (row.platform === 'custom' && !row.base_url) continue;
     try {
-      out.push({ id: row.id, platform: row.platform, key: decrypt(row.encrypted_key, row.iv, row.auth_tag), baseUrl: row.base_url, scope: parseModelScope(row.model_scope_json) });
+      out.push({ id: row.id, platform: row.platform, key: decrypt(row.encrypted_key, row.iv, row.auth_tag), baseUrl: row.base_url, proxyUrl: decryptProxyUrl(row), scope: parseModelScope(row.model_scope_json) });
     } catch { /* undecryptable row is not a candidate */ }
   }
   // Custom endpoints (the operator's explicit rerank relays) go first.
@@ -105,13 +108,14 @@ async function callProvider(cand: RerankCandidate, model: string | undefined, qu
   // proxyFetch, like every other inference path (#1879): for a custom base URL
   // it re-checks the address on every request and refuses redirects, so a
   // stored base URL cannot send the bearer key to a metadata or internal
-  // address. It also applies the configured outbound proxy.
-  const res = await proxyFetch(url, {
+  // address. It also applies the configured outbound proxy, and withKeyProxy
+  // routes the call through this key's own proxy when it has one (#590).
+  const res = await withKeyProxy(cand.proxyUrl, () => proxyFetch(url, {
     method: 'POST',
     headers: { Authorization: `Bearer ${cand.key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: modelId, query, documents, top_n: topN }),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  }, cand.platform, 'unknown', FETCH_TIMEOUT_MS);
+  }, cand.platform, 'unknown', FETCH_TIMEOUT_MS));
   if (!res.ok) throw await upstreamError(res);
   const body = await res.json() as { results?: { index?: number; relevance_score?: number; document?: { text?: string } | string }[] };
   if (!Array.isArray(body.results)) throw new RerankError('upstream returned malformed rerank results', 502);
