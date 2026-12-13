@@ -14,6 +14,7 @@ import { I18nProvider } from '@/i18n'
 import { AuthGate } from './auth-gate'
 
 const MINTED = 'minted-desktop-session'
+const OLDER = 'session-from-an-earlier-launch'
 
 let root: Root
 let container: HTMLDivElement
@@ -65,7 +66,8 @@ beforeEach(() => {
       return desktopFlag ? json({ token: MINTED }) : json({ error: { message: 'forbidden' } }, 403)
     }
     if (url.endsWith('/api/auth/status')) {
-      const ok = new Headers(init?.headers).get('Authorization') === `Bearer ${MINTED}`
+      const auth = new Headers(init?.headers).get('Authorization')
+      const ok = auth === `Bearer ${MINTED}` || auth === `Bearer ${OLDER}`
       return json({ needsSetup: false, authenticated: ok, email: ok ? 'desktop@localhost' : null, desktop: desktopFlag })
     }
     return json({ error: { message: `unexpected ${url}` } }, 404)
@@ -115,5 +117,22 @@ describe('AuthGate in a browser tab on a desktop install (#1399)', () => {
     await flush()
     expect(sentNonces).toEqual([NONCE])
     expect(window.location.pathname + window.location.search + window.location.hash).toBe('/keys?x=1#tab=2')
+  })
+  it('redeems the tray nonce even when the browser still holds an older session', async () => {
+    localStorage.setItem('freellmapi_dashboard_token', OLDER)
+    mount()
+    await flush()
+    expect(sessionCalls).toBe(1)
+    expect(localStorage.getItem('freellmapi_dashboard_token')).toBe(MINTED)
+    expect(container.querySelector('[data-testid="app"]')).not.toBeNull()
+  })
+
+  it('keeps an existing session and asks for nothing when there is no nonce', async () => {
+    window.history.replaceState(null, '', '/')
+    localStorage.setItem('freellmapi_dashboard_token', OLDER)
+    mount()
+    await flush()
+    expect(sessionCalls).toBe(0)
+    expect(container.querySelector('[data-testid="app"]')).not.toBeNull()
   })
 })

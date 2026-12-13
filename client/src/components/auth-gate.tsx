@@ -508,13 +508,21 @@ export function AuthGate({ children }: { children: ReactNode }) {
     () => (browserNonce ? () => browserDesktopSession(browserNonce) : null),
     [browserNonce],
   )
-  const desktopSession = desktopSessionBridge() ?? (data?.desktop ? browserSession : null)
-  const desktopNeedsSession = !!desktopSession && !!data && (data.needsSetup || !data.authenticated)
+  const bridge = desktopSessionBridge()
+  const desktopSession = bridge ?? (data?.desktop ? browserSession : null)
+  // A tray hand-off is redeemed even when this browser still holds a session:
+  // only a session minted by this launch of the app waives the password on key
+  // export / reveal, and an older one would leave the desktop user locked out.
+  const [handoffDone, setHandoffDone] = useState(false)
+  const trayHandoff = !bridge && !!browserSession && !handoffDone
+  const desktopNeedsSession = !!desktopSession && !!data
+    && (data.needsSetup || !data.authenticated || trayHandoff)
   const repairing = useRef(false)
   const [repairFailed, setRepairFailed] = useState(false)
   useEffect(() => {
     if (!desktopNeedsSession || !desktopSession || repairing.current || repairFailed) return
     repairing.current = true
+    setHandoffDone(true)
     ;(async () => {
       try {
         const token = await desktopSession()
