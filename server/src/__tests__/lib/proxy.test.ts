@@ -1052,6 +1052,7 @@ describe('probeProxyUrl (#863)', () => {
 
   it('never sends the saved relay token to a different draft relay URL', async () => {
     applyProxyUrl('https://relay.saved.example');
+    applyProxyMode('fetch-relay');
     applyFetchRelayToken('saved-relay-secret');
     try {
       const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
@@ -1064,7 +1065,13 @@ describe('probeProxyUrl (#863)', () => {
       expect(authOf(0)).toBeNull();
       expect(fetchSpy.mock.calls[1]?.[0]).toBe('https://relay.saved.example');
       expect(authOf(1)).toBe('Bearer saved-relay-secret');
+
+      // A saved forward proxy is not the relay the token belongs to.
+      applyProxyMode('forward');
+      await probeProxyUrl('https://relay.saved.example', { mode: 'fetch-relay' });
+      expect(authOf(2)).toBeNull();
     } finally {
+      applyProxyMode('forward');
       applyFetchRelayToken('');
     }
   });

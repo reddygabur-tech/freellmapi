@@ -406,6 +406,21 @@ describe('outbound proxy changes require the dashboard password', () => {
     ]);
   });
 
+  it('does not send the retained relay token to the saved URL once it is a forward proxy', async () => {
+    await saveOwnerRelay();
+    const switched = await request(app, 'PUT', '/api/settings/proxy', { proxyMode: 'forward' }, token);
+    expect(switched.status).toBe(200);
+    const probes = captureRelayProbes();
+
+    const { status } = await request(app, 'POST', '/api/settings/proxy/test', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: SAVED_RELAY,
+    }, token, null);
+
+    expect(status).toBe(403);
+    expect(probes).toEqual([]);
+  });
+
   it('lets the owner test a new relay URL with the saved token after the password', async () => {
     await saveOwnerRelay();
     const probes = captureRelayProbes();

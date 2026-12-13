@@ -75,7 +75,7 @@ export function ProxySettingsSection() {
   const testUsesSavedTokenElsewhere = proxyMode === 'fetch-relay'
     && !fetchRelayToken.trim()
     && Boolean(data?.fetchRelayTokenConfigured)
-    && (proxyUrl.trim() || data?.proxyUrl) !== data?.proxyUrl
+    && ((proxyUrl.trim() || data?.proxyUrl) !== data?.proxyUrl || data?.proxyMode !== 'fetch-relay')
   const askPassword = !isDesktopApp && (routeChanged || testUsesSavedTokenElsewhere)
   const reauthHeaders = askPassword && password ? { 'x-reauth-password': password } : undefined
 

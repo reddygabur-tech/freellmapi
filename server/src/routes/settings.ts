@@ -665,7 +665,8 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
     res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
     return;
   }
-  // The saved relay token authenticates this install to the SAVED relay. A
+  // The saved relay token authenticates this install to the SAVED relay (the
+  // saved URL in fetch-relay mode; a saved forward proxy is not one). A
   // draft URL is whatever the caller typed, so sending the saved token there
   // would hand the credential to any server a session holder names. The token
   // only goes to a different URL after the password re-check; otherwise the
@@ -676,7 +677,8 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
     if (suppliedToken) {
       relayToken = suppliedToken;
     } else if (getFetchRelayToken()) {
-      if (url !== getProxyUrl() && !passesReauth(req, res, 'send the saved relay token to a new relay URL')) return;
+      const isSavedRelay = url === getProxyUrl() && getProxyMode() === 'fetch-relay';
+      if (!isSavedRelay && !passesReauth(req, res, 'send the saved relay token to a new relay URL')) return;
       relayToken = getFetchRelayToken();
     }
   }
