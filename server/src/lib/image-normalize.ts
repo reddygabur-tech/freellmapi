@@ -30,13 +30,22 @@ import type { ChatMessage } from '@freellmapi/shared/types.js';
 //
 // Input formats: anything libvips decodes — jpeg, png, webp, gif (first
 // frame only — animation is dropped), tiff (first page), bmp, svg (rasterized
-// at native size), avif. Formats it can't decode (notably HEIC on standard
+// at native size), avif. Images over MAX_INPUT_PIXELS (16MP) are never
+// decoded and ride through unchanged. Formats it can't decode (notably HEIC on standard
 // builds) and any corrupt payload fall through untouched: the provider sees
 // the original and decides.
 
 const DEFAULT_MAX_DIMENSION = 2048;
 const DEFAULT_THRESHOLD_KB = 1024;
 const DEFAULT_QUALITY = 90;
+
+// Decode budget per inbound image, matching services/media.ts. Without it
+// sharp falls back to its ~268MP default, so a ~1MB PNG (or a tiny SVG)
+// declaring 16383x16383 makes libvips decode it up to three times
+// (metadata, stats, resize+encode). sharp enforces this from the header,
+// before any pixel is decoded, so over-limit images pass through untouched.
+export const MAX_INPUT_PIXELS = 16 * 1024 * 1024;
+const SHARP_INPUT_OPTIONS = { limitInputPixels: MAX_INPUT_PIXELS, failOn: 'warning' } as const;
 
 // sharp is a NATIVE module: it ships a prebuilt libvips per platform+arch, and
 // a static `import sharp from 'sharp'` makes a missing or mismatched binary an
@@ -210,10 +219,11 @@ async function normalizeDataUrl(sharp: Sharp, candidate: Candidate, opts: Resolv
   }
 
   try {
-    const image = sharp(buffer);
+    const image = sharp(buffer, SHARP_INPUT_OPTIONS);
     const meta = await image.metadata();
     const width = meta.width ?? 0;
     const height = meta.height ?? 0;
+    if (width * height > MAX_INPUT_PIXELS) return null;
     const needsResize = width > opts.maxDimension || height > opts.maxDimension;
     // Small, right-sized, already-compact: nothing to win — skip the decode.
     if (!needsResize && alreadyCompact && rawBytes < opts.thresholdBytes) return null;
@@ -238,7 +248,7 @@ async function normalizeDataUrl(sharp: Sharp, candidate: Candidate, opts: Resolv
     let keepAlpha = false;
     if (meta.hasAlpha) {
       try {
-        keepAlpha = (await sharp(buffer).stats()).isOpaque === false;
+        keepAlpha = (await sharp(buffer, SHARP_INPUT_OPTIONS).stats()).isOpaque === false;
       } catch {
         keepAlpha = true; // unknown opacity: stay lossless
       }
