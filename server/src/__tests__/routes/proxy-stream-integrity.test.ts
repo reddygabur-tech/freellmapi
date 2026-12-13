@@ -565,6 +565,25 @@ describe('sticky session integrity', () => {
     expect(getStickyModel(conv, undefined, undefined, scopeB)).toBeUndefined();
   });
 
+  it('never lets an unscoped caller forge a scoped session key', () => {
+    const scope = inferenceCallerScope({} as any, { kind: 'profile', profileId: 7, name: 'p', systemPrompt: null });
+    const conv = [
+      { role: 'user' as const, content: 'scoped opener' },
+      { role: 'assistant' as const, content: 'hi' },
+      { role: 'user' as const, content: 'next' },
+    ];
+    setStickyModel(conv, 31, 'victim-sess', undefined, scope);
+    setStickyModel(conv, 32, undefined, undefined, scope);
+    // An unscoped route (e.g. /v1/responses) embedding the scope in its own
+    // x-session-id or opener must not overwrite the scoped entries.
+    const forgedOpener = [{ role: 'user' as const, content: `${scope}::scoped opener` }];
+    setStickyModel(forgedOpener, 99);
+    setStickyModel(conv, 99, `${scope}:victim-sess`);
+    setStickyModel(conv, 99, `scoped:${scope}:hdr:victim-sess`);
+    expect(getStickyModel(conv, 'victim-sess', undefined, scope)).toBe(31);
+    expect(getStickyModel(conv, undefined, undefined, scope)).toBe(32);
+  });
+
   it('derives a distinct, stable, hashed caller scope per credential', () => {
     const req = (extra: Record<string, unknown> = {}) => ({ ...extra }) as any;
     const unified = inferenceCallerScope(req(), { kind: 'unified', systemPrompt: null });

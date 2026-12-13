@@ -294,18 +294,24 @@ export function sessionIdentityMessages(messages: ChatMessage[]): ChatMessage[] 
 
 // `callerScope` (inferenceCallerScope) isolates callers that reuse the same
 // x-session-id or opening message; omitted, the key is unscoped as before.
+// Scoped keys carry a `scoped:<scope>:` prefix that an unscoped key (`hdr:…`
+// or a bare sha1) can never produce, so no client-chosen session id or
+// opener on an unscoped route can land on a scoped caller's entry.
 export function getSessionKey(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string, callerScope?: string): string {
+  const key = unscopedSessionKey(messages, sessionIdHeader, strategyKey);
+  return key && callerScope ? `scoped:${callerScope}:${key}` : key;
+}
+
+function unscopedSessionKey(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string): string {
   if (sessionIdHeader) {
-    const hdr = callerScope ? `hdr:${callerScope}:${sessionIdHeader}` : `hdr:${sessionIdHeader}`;
-    return strategyKey ? `${hdr}::${strategyKey}` : hdr;
+    return strategyKey ? `hdr:${sessionIdHeader}::${strategyKey}` : `hdr:${sessionIdHeader}`;
   }
 
   const firstUser = messages.find(m => m.role === 'user');
   if (!firstUser) return '';
   const text = contentToString(firstUser.content ?? '');
   if (!text) return '';
-  const scoped = callerScope ? `${callerScope}::${text}` : text;
-  const payload = strategyKey ? `${scoped}::${strategyKey}` : scoped;
+  const payload = strategyKey ? `${text}::${strategyKey}` : text;
   return crypto.createHash('sha1').update(payload).digest('hex');
 }
 
@@ -2612,7 +2618,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     let injectedHandoffTokens = 0;
     if (handoffMode !== 'off' && sessionKey) {
       const handoff = maybeInjectContextHandoff({ mode: handoffMode, sessionKey, messages, selectedModelKey: modelKey });
-      if (handoff.injected) console.log(`[Proxy] Context handoff injected (session ${sessionKey.slice(0, 8)}…, model switch detected)`);
+      if (handoff.injected) console.log(`[Proxy] Context handoff injected (session …${sessionKey.slice(-8)}, model switch detected)`);
       outboundMessages = handoff.messages;
       injectedHandoffTokens = handoff.injectedTokens;
     }
