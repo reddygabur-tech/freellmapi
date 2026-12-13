@@ -354,6 +354,12 @@ describe('resolveProviderUrl', () => {
       .toMatchObject({ allowed: false });
   });
 
+  it('resolves an absolute (trailing-dot) hostname as written, so the pinned address is the FQDN\'s', async () => {
+    const resolve = vi.fn().mockResolvedValue(['203.0.113.7']);
+    await resolveProviderUrl('https://llm.example./v1', { resolve, blockPrivate: false });
+    expect(resolve).toHaveBeenCalledWith('llm.example.');
+  });
+
   it('marks IP literals so no DNS pinning is needed', async () => {
     expect(await resolveProviderUrl('http://192.168.1.20:11434/v1', { blockPrivate: false }))
       .toEqual({ allowed: true, addresses: ['192.168.1.20'], isIpLiteral: true });

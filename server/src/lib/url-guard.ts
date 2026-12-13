@@ -257,7 +257,10 @@ export async function resolveProviderUrl(rawUrl: string, opts: AssessOptions = {
     addresses = [hostname];
   } else {
     try {
-      addresses = await (opts.resolve ?? defaultResolve)(hostname);
+      // Resolve the name as written: a trailing dot marks it absolute, so no
+      // DNS search suffix can turn it into another host than fetch() would hit.
+      const lookupName = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      addresses = await (opts.resolve ?? defaultResolve)(lookupName);
     } catch {
       addresses = [];
     }
