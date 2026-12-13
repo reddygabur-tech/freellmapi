@@ -1,13 +1,14 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, dialog, ipcMain, clipboard, nativeTheme, net, screen, shell, type Tray } from 'electron';
-import { startServer, ensureSessionToken, getUnifiedApiKey, isAutoUpdateCheckEnabled, backupBeforeUpdate, outboundProxyUrl, setCatalogFallbackFetch } from './server.mjs';
+import { app, dialog, ipcMain, clipboard, nativeTheme, net, screen, shell, type Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { startServer, ensureSessionToken, desktopBrowserSignInUrl, getUnifiedApiKey, isAutoUpdateCheckEnabled, backupBeforeUpdate, outboundProxyUrl, setCatalogFallbackFetch } from './server.mjs';
 import { loadConfig, saveConfig } from './config.js';
 import { installFileLogger } from './logger.js';
 import { buildTray, refreshTrayLocale } from './tray.js';
 import { trayIsInMenuBar } from './tray-visibility.js';
 import { shouldOpenDashboardOnLaunch } from './tray-platform.js';
-import { openDashboard } from './window.js';
+import { openDashboard, getDashboardWindow } from './window.js';
+import { isDashboardSender } from './ipc-trust.js';
 import { todayStats, hourlyRequests, successRateToday } from './stats.js';
 import { normalizeLocale, nativeStrings, type NativeLocale } from './i18n.js';
 import { installGpuRecovery } from './gpu-recovery-host.js';
@@ -66,7 +67,7 @@ if (!app.requestSingleInstanceLock()) {
   );
 
   app.on('second-instance', () => {
-    if (sessionToken) openDashboard(resolvedPort, sessionToken);
+    if (sessionToken) openDashboard(resolvedPort);
   });
 
   // Reopening a *running* app on macOS — double-clicking it in Finder, clicking
@@ -75,7 +76,7 @@ if (!app.requestSingleInstanceLock()) {
   // never fires for it. Without this handler a user whose tray icon is hidden
   // or clipped by the menu bar has no way back into the UI at all (#807).
   app.on('activate', () => {
-    if (sessionToken) openDashboard(resolvedPort, sessionToken);
+    if (sessionToken) openDashboard(resolvedPort);
   });
 
   // The app lives in the tray; closing the dashboard window must not quit.
@@ -154,7 +155,7 @@ if (!app.requestSingleInstanceLock()) {
     const { getPopoverWindow } = await import('./popover.js');
     getPopoverWindow()?.webContents.send('freeapi:refresh');
   });
-  ipcMain.handle('freeapi:open-dashboard', () => openDashboard(resolvedPort, sessionToken));
+  ipcMain.handle('freeapi:open-dashboard', () => openDashboard(resolvedPort));
   ipcMain.handle('freeapi:copy-base-url', (_e, kind: unknown) =>
     clipboard.writeText(gatewayBaseUrl(resolvedPort, parseBaseUrlKind(kind))));
   ipcMain.handle('freeapi:copy-api-key', () => clipboard.writeText(getUnifiedApiKey()));
@@ -171,10 +172,35 @@ if (!app.requestSingleInstanceLock()) {
   // __FREEAPI_SESSION__). The window never shows a login form: its account has
   // a random password nobody knows, so when the boot-time session is gone the
   // only sane answer is a new one. Later windows reuse it too.
-  ipcMain.handle('freeapi:session-token', () => {
+  // Only the dashboard window may ask (ipc-trust.ts): the popover and any other
+  // renderer get nothing.
+  const fromDashboard = (e: IpcMainEvent | IpcMainInvokeEvent) => {
+    const win = getDashboardWindow();
+    return isDashboardSender(
+      e.sender,
+      win && !win.isDestroyed() ? win.webContents : null,
+      e.senderFrame?.url,
+      resolvedPort,
+    );
+  };
+  ipcMain.handle('freeapi:session-token', (e) => {
+    if (!fromDashboard(e)) return null;
     sessionToken = ensureSessionToken();
     return sessionToken;
   });
+  // The preload's boot-time seed. Synchronous so localStorage is filled before
+  // any page script runs; replaces the old --freeapi-token= argv, which put the
+  // session on the renderer's command line for every OS user to read.
+  ipcMain.on('freeapi:initial-session-token', (e) => {
+    e.returnValue = fromDashboard(e) && sessionToken ? sessionToken : null;
+  });
+  const openInBrowser = () => {
+    try {
+      void shell.openExternal(desktopBrowserSignInUrl(resolvedPort));
+    } catch (err) {
+      console.warn('[desktop] could not open the dashboard in a browser:', err);
+    }
+  };
 
   // Flip the LAN-access flag and relaunch so the server rebinds (127.0.0.1 ↔
   // 0.0.0.0). Enabling shows a one-time warning: the API becomes reachable by
@@ -241,7 +267,7 @@ if (!app.requestSingleInstanceLock()) {
       defaultId: 0,
       cancelId: 1,
     });
-    if (choice === 0) openDashboard(port, sessionToken);
+    if (choice === 0) openDashboard(port);
   }
 
   // The bundle ships LSUIElement, so the app starts as an accessory with no
@@ -316,7 +342,7 @@ if (!app.requestSingleInstanceLock()) {
       try {
         tray = buildTray(
           port,
-          sessionToken,
+          openInBrowser,
           () => locale,
           () => loadConfig().lanAccess ?? false,
           toggleLanAccess,
@@ -341,7 +367,7 @@ if (!app.requestSingleInstanceLock()) {
         !process.env.FREEAPI_SHOT
         && shouldOpenDashboardOnLaunch(process.platform, { trayBuilt: tray !== null, welcomedBefore })
       ) {
-        openDashboard(port, sessionToken);
+        openDashboard(port);
         if (!welcomedBefore) saveConfig({ ...loadConfig(), launchDashboardShown: true });
       }
 
@@ -363,7 +389,7 @@ if (!app.requestSingleInstanceLock()) {
           // FREEAPI_THEME forces a theme for captures — skip the dashboard
           // then, or its theme report would immediately override the override.
           if (!process.env.FREEAPI_THEME) {
-            openDashboard(port, sessionToken);
+            openDashboard(port);
             await sleep(2500);
             const dashWin = getDashboardWindow();
             if (dashWin) {
@@ -378,7 +404,7 @@ if (!app.requestSingleInstanceLock()) {
         await sleep(1500);
         const pop = await getPopoverWindow()?.webContents.capturePage();
         if (pop) fs.writeFileSync('/tmp/freeapi-popover.png', pop.toPNG());
-        openDashboard(port, sessionToken);
+        openDashboard(port);
         await sleep(3000);
         const dash = await getDashboardWindow()?.webContents.capturePage();
         if (dash) fs.writeFileSync('/tmp/freeapi-dashboard.png', dash.toPNG());

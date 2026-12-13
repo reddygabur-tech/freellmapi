@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { verifyCredentials, recordReauthFailure, clearReauthFailures } from '../services/auth.js';
+import { verifyCredentials, recordReauthFailure, clearReauthFailures, isDesktopTrustedSession } from '../services/auth.js';
 import { isTrustedLocalRequest } from './loopback.js';
 
 // Is the caller connecting from this machine? The socket peer decides, and a
@@ -17,8 +17,21 @@ const isLocalRemote = (req: Request): boolean => isTrustedLocalRequest(req);
 // it — but ONLY for a request from this machine. The desktop app can bind
 // 0.0.0.0 through its LAN-access toggle, and a remote viewer on that LAN still
 // has to prove the password before it can lift a key.
+//
+// Loopback alone is not proof of being the desktop user: any local process or
+// other OS user can reach 127.0.0.1. So the waiver also needs a session the
+// desktop shell itself minted during this launch (its window over IPC, or a
+// browser tab via the tray's one-time nonce). Any other session, including one
+// minted before this build, must re-enter the password.
+function sessionToken(req: Request): string | undefined {
+  return req.headers.authorization?.replace(/^Bearer\s+/i, '')
+    ?? (req.headers['x-dashboard-token'] as string | undefined);
+}
+
 export function skipsReauth(req: Request): boolean {
-  return process.env.FREEAPI_DESKTOP === '1' && isLocalRemote(req);
+  return process.env.FREEAPI_DESKTOP === '1'
+    && isLocalRemote(req)
+    && isDesktopTrustedSession(sessionToken(req));
 }
 
 // Re-verify the dashboard password for an endpoint a stolen session alone must
@@ -37,9 +50,7 @@ export function passesReauth(req: Request, res: Response, action: string): boole
     return false;
   }
   if (!verifyCredentials(user.email, password)) {
-    const token = req.headers.authorization?.replace(/^Bearer\s+/i, '')
-      ?? (req.headers['x-dashboard-token'] as string | undefined);
-    if (recordReauthFailure(user.userId, token)) {
+    if (recordReauthFailure(user.userId, sessionToken(req))) {
       res.status(401).json({ error: { message: 'Too many incorrect attempts. You have been signed out.', type: 'authentication_error' } });
     } else {
       res.status(403).json({ error: { message: `Password verification required to ${action}`, type: 'authentication_error' } });

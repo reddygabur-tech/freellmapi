@@ -57,14 +57,82 @@ export function verifyCredentials(email: string, password: string): SessionUser 
 
 /** Desktop app only: a session for the install's account, creating the hidden
  *  machine account (`desktop@localhost`, random password nobody knows) on first
- *  run. The desktop window gets this over IPC; a browser tab on the same
- *  machine gets it from POST /api/auth/desktop-session (routes/auth.ts). */
+ *  run. Only the desktop shell's own paths may reach this: the dashboard window
+ *  over IPC, and a browser tab that presents a one-time sign-in nonce the tray
+ *  issued (POST /api/auth/desktop-session in routes/auth.ts). The session is
+ *  remembered as desktop-trusted for this launch (see isDesktopTrustedSession). */
 export function desktopSessionToken(): string {
   if (userCount() === 0) {
     createUser('desktop@localhost', crypto.randomBytes(24).toString('hex'));
   }
   const first = getDb().prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get() as { id: number };
-  return createSession(first.id);
+  const token = createSession(first.id);
+  trustDesktopSession(token);
+  return token;
+}
+
+// ── Desktop trust (per launch, in memory) ─────────────────────────────────
+// The desktop build has no password anyone knows, so key export/reveal cannot
+// re-ask for one. Being on loopback is not a credential — any local process or
+// other OS user can open a socket to 127.0.0.1 — so the password is only waived
+// for a session the desktop shell itself handed out during THIS launch. Kept in
+// memory on purpose: a session minted by an older build, or by anything other
+// than the shell, never gains the waiver.
+const MAX_TRUSTED_DESKTOP_SESSIONS = 256;
+const trustedDesktopSessions = new Set<string>();
+
+function trustDesktopSession(token: string): void {
+  trustedDesktopSessions.add(sha256(token));
+  while (trustedDesktopSessions.size > MAX_TRUSTED_DESKTOP_SESSIONS) {
+    const oldest = trustedDesktopSessions.values().next().value as string;
+    trustedDesktopSessions.delete(oldest);
+  }
+}
+
+/** Was this session minted by the desktop shell (IPC or a one-time browser
+ *  nonce) during the current launch, and is it still live? */
+export function isDesktopTrustedSession(token: string | undefined | null): boolean {
+  if (!token) return false;
+  if (!trustedDesktopSessions.has(sha256(token))) return false;
+  return validateSession(token) !== null;
+}
+
+// One-time browser sign-in nonces for the tray's "Open in Browser". The shell
+// mints one, opens http://127.0.0.1:<port>/#desktop-signin=<nonce>, and the
+// dashboard trades it once for a session. Short-lived and single-use, so a
+// nonce seen later (browser history) is worthless.
+const DESKTOP_NONCE_TTL_MS = 2 * 60 * 1000;
+const MAX_PENDING_DESKTOP_NONCES = 16;
+const desktopNonces = new Map<string, number>();
+
+/** Desktop shell only: a fresh single-use nonce for POST /api/auth/desktop-session. */
+export function issueDesktopSignInNonce(now = Date.now()): string {
+  for (const [hash, expires] of desktopNonces) {
+    if (expires <= now) desktopNonces.delete(hash);
+  }
+  while (desktopNonces.size >= MAX_PENDING_DESKTOP_NONCES) {
+    const oldest = desktopNonces.keys().next().value as string;
+    desktopNonces.delete(oldest);
+  }
+  const nonce = crypto.randomBytes(32).toString('hex');
+  desktopNonces.set(sha256(nonce), now + DESKTOP_NONCE_TTL_MS);
+  return nonce;
+}
+
+/** Spend a nonce. True exactly once per unexpired nonce issued by this process. */
+export function consumeDesktopSignInNonce(nonce: unknown, now = Date.now()): boolean {
+  if (typeof nonce !== 'string' || !/^[0-9a-f]{64}$/.test(nonce)) return false;
+  const hash = sha256(nonce);
+  const expires = desktopNonces.get(hash);
+  if (expires === undefined) return false;
+  desktopNonces.delete(hash);
+  return expires > now;
+}
+
+/** Test hook. */
+export function resetDesktopAuthState(): void {
+  trustedDesktopSessions.clear();
+  desktopNonces.clear();
 }
 
 /** Mint a session and return the raw token (only the hash is persisted). */
@@ -94,6 +162,7 @@ export function validateSession(token: string | undefined | null): SessionUser |
 
 export function deleteSession(token: string | undefined | null): void {
   if (!token) return;
+  trustedDesktopSessions.delete(sha256(token));
   getDb().prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
 }
 

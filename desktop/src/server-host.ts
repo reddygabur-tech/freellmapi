@@ -25,7 +25,7 @@ import { loadCacheFromDb } from '../../server/src/services/cache.js';
 import { startWakeDetect } from '../../server/src/lib/wake-detect.js';
 import { installProcessSafetyNet } from '../../server/src/lib/process-safety-net.js';
 import { installLogRedaction } from '../../server/src/lib/log-redaction.js';
-import { desktopSessionToken } from '../../server/src/services/auth.js';
+import { desktopSessionToken, issueDesktopSignInNonce } from '../../server/src/services/auth.js';
 import { NodeScheduler } from '../../server/src/lib/scheduler.js';
 
 export { getDb, getUnifiedApiKey, isAutoUpdateCheckEnabled };
@@ -127,7 +127,10 @@ export async function startServer(opts: StartOptions): Promise<ServerHandle> {
   // key reveal / export would lock the user out. Mark the process as the
   // desktop embedder; the server then skips re-auth for those two endpoints,
   // and only for requests arriving over loopback — with LAN access on we bind
-  // 0.0.0.0, and a remote viewer must still enter the password.
+  // 0.0.0.0, and a remote viewer must still enter the password — AND only for
+  // a session this shell minted during this launch (ensureSessionToken or a
+  // tray-issued browser nonce). Loopback alone is not a credential: any local
+  // process or other OS user can connect to 127.0.0.1.
   process.env.FREEAPI_DESKTOP = '1';
   initDb(opts.dbPath);
   // One sweep at boot, while the DB is quiet — expired cooldown rows are only
@@ -182,6 +185,13 @@ export async function startServer(opts: StartOptions): Promise<ServerHandle> {
 // is random and never shown — sessions are minted directly against the DB.
 export function ensureSessionToken(): string {
   return desktopSessionToken();
+}
+
+// The tray's "Open in Browser": a one-time, short-lived nonce the dashboard tab
+// trades for a session at POST /api/auth/desktop-session. Carried in the URL
+// fragment so it never reaches a server log or a Referer header.
+export function desktopBrowserSignInUrl(port: number): string {
+  return `http://127.0.0.1:${port}/#desktop-signin=${issueDesktopSignInNonce()}`;
 }
 
 async function listenWithScan(

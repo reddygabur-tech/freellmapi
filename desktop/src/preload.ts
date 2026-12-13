@@ -1,18 +1,16 @@
 // Built to build/preload.cjs (CommonJS — the reliable preload format).
 // Runs in the renderer before any page script: seeds the dashboard session
 // token into localStorage so AuthGate's very first /api/auth/status call is
-// authenticated. The token arrives via additionalArguments (process.argv),
-// which avoids templating strings into executeJavaScript.
+// authenticated. The token comes from the main process over synchronous IPC,
+// never process.argv: a renderer's command line is readable by other OS users.
 import { contextBridge, ipcRenderer } from 'electron';
 
 const TOKEN_KEY = 'freellmapi_dashboard_token';
-const arg = process.argv.find((a) => a.startsWith('--freeapi-token='));
-if (arg) {
-  try {
-    window.localStorage.setItem(TOKEN_KEY, arg.slice('--freeapi-token='.length));
-  } catch {
-    // localStorage unavailable — the dashboard will show its login screen.
-  }
+try {
+  const token: unknown = ipcRenderer.sendSync('freeapi:initial-session-token');
+  if (typeof token === 'string' && token) window.localStorage.setItem(TOKEN_KEY, token);
+} catch {
+  // No token or no localStorage — AuthGate asks __FREEAPI_SESSION__ instead.
 }
 
 // Lets the client adapt its chrome (drag region, traffic-light padding,
