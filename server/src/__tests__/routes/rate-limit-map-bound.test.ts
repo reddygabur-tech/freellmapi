@@ -24,18 +24,24 @@ function distinctIPv4(i: number): string {
   return `10.${(i >> 16) & 0xff}.${(i >> 8) & 0xff}.${i & 0xff}`;
 }
 
-// Count Map entries walked by the store so a regression to a full scan per
-// request shows up deterministically instead of as a flaky timing.
+// Count Map entries walked by the store so a regression to scanning the map
+// per request shows up deterministically instead of as a flaky timing.
 function countIteration(store: RateWindowStore): { visited: number } {
   const map = (store as any).windows as Map<string, unknown>;
   const counter = { visited: 0 };
-  const original = Map.prototype[Symbol.iterator];
-  (map as any)[Symbol.iterator] = function* () {
-    for (const entry of original.call(map)) {
-      counter.visited += 1;
-      yield entry;
-    }
+  const wrap = (name: 'entries' | 'keys' | 'values' | typeof Symbol.iterator) => {
+    const original = (Map.prototype as any)[name] as () => Iterator<unknown>;
+    (map as any)[name] = function* () {
+      for (const item of { [Symbol.iterator]: () => original.call(map) }) {
+        counter.visited += 1;
+        yield item;
+      }
+    };
   };
+  wrap('entries');
+  wrap('keys');
+  wrap('values');
+  wrap(Symbol.iterator);
   return counter;
 }
 
@@ -81,8 +87,9 @@ describe('RateWindowStore', () => {
     }
     expect(maxSize).toBe(MAX_TRACKED_IPS);
     expect(store.size).toBe(MAX_TRACKED_IPS);
-    // A full scan past the cap would walk ~10k entries per request (~1e8 total).
-    expect(counter.visited).toBeLessThanOrEqual(hits);
+    expect(counter.visited).toBe(0);
+    const pending = (store as any).queue.length - (store as any).head;
+    expect(pending).toBeLessThanOrEqual(MAX_TRACKED_IPS);
   });
 
   it('evicts the oldest window first when full', () => {

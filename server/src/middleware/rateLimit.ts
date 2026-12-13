@@ -61,12 +61,21 @@ export function rateLimitKey(raw: string | undefined): string {
   return `${g.slice(0, 4).map(x => x.toString(16)).join(':')}::/64`;
 }
 
-// Fixed-window counters kept in a Map ordered by resetAt: a key is (re)inserted
-// at the end whenever its window starts, and every window is WINDOW_MS long, so
-// the oldest window is always first. That makes pruning expired entries and
-// evicting the oldest one O(1) amortised instead of a full scan.
+// Fixed-window counters keyed by client. Windows are also queued in the order
+// they start; every window is WINDOW_MS long, so the queue head is always the
+// oldest window. Pruning expired windows and evicting the oldest one pop from
+// the head in O(1) amortised time, and the Map itself is never iterated (V8
+// leaves deleted Map slots in place, so walking it from the front would rescan
+// them on every request).
+interface QueuedWindow {
+  key: string;
+  state: WindowState;
+}
+
 export class RateWindowStore {
   private readonly windows = new Map<string, WindowState>();
+  private queue: QueuedWindow[] = [];
+  private head = 0;
 
   constructor(private readonly maxEntries = MAX_TRACKED_IPS) {}
 
@@ -79,23 +88,46 @@ export class RateWindowStore {
 
     let state = this.windows.get(key);
     if (!state || now >= state.resetAt) {
-      this.windows.delete(key);
-      while (this.windows.size >= this.maxEntries) {
-        const oldest = this.windows.keys().next().value as string;
-        this.windows.delete(oldest);
+      if (!state) {
+        while (this.windows.size >= this.maxEntries) this.evictOldest();
       }
       state = { count: 0, resetAt: now + WINDOW_MS };
       this.windows.set(key, state);
+      this.queue.push({ key, state });
     }
     state.count += 1;
     return state;
   }
 
-  private pruneExpired(now: number): void {
-    for (const [key, value] of this.windows) {
-      if (now < value.resetAt) break;
-      this.windows.delete(key);
+  // Queue entries whose key has since started a new window are stale; skip them.
+  private peekLive(): QueuedWindow | undefined {
+    while (this.head < this.queue.length) {
+      const entry = this.queue[this.head];
+      if (this.windows.get(entry.key) === entry.state) return entry;
+      this.head += 1;
     }
+    return undefined;
+  }
+
+  private popHead(entry: QueuedWindow): void {
+    this.windows.delete(entry.key);
+    this.head += 1;
+    if (this.head >= 1024 && this.head * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  private pruneExpired(now: number): void {
+    for (let entry = this.peekLive(); entry && now >= entry.state.resetAt; entry = this.peekLive()) {
+      this.popHead(entry);
+    }
+  }
+
+  private evictOldest(): void {
+    const entry = this.peekLive();
+    if (entry) this.popHead(entry);
+    else this.windows.clear();
   }
 }
 
