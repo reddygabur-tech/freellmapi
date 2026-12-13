@@ -40,6 +40,8 @@ const PURE_MODULES = [
   'header-value.ts',
   // Socket peer and the nearest proxy's hop decide locality; nothing is injected (#1884).
   'loopback.ts',
+  // Login lockout state; the clock is injectable so eviction is testable.
+  'login-throttle.ts',
   'provider-identity.ts',
   'provider-size-parser.ts',
   'retry-hint.ts',
