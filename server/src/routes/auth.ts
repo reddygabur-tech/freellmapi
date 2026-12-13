@@ -19,6 +19,7 @@ import {
 } from '../services/auth.js';
 import { setupCodeMatches, clearSetupCode } from '../lib/setup-code.js';
 import { isTrustedLocalRequest } from '../lib/loopback.js';
+import { createLoginThrottle } from '../lib/login-throttle.js';
 import { generateResetCode, resetCodeMatches, clearResetCode } from '../lib/reset-code.js';
 
 export const authRouter = Router();
@@ -51,11 +52,14 @@ const loginSchema = z.object({
 // distributed store; this just blunts online password guessing.
 const MAX_ATTEMPTS = 5;
 const LOCKOUT_MS = 15 * 60 * 1000;
-// Bound the map so a flood of distinct addresses cannot grow it without limit;
-// expired buckets are pruned opportunistically, mirroring the per-IP limiter in
-// middleware/rateLimit.ts.
+// Bounded at MAX_TRACKED_EMAILS without ever evicting a live failure count;
+// see lib/login-throttle.ts.
 const MAX_TRACKED_EMAILS = 10_000;
-const attempts = new Map<string, { count: number; lockedUntil: number }>();
+const throttle = createLoginThrottle({
+  maxAttempts: MAX_ATTEMPTS,
+  lockoutMs: LOCKOUT_MS,
+  maxTracked: MAX_TRACKED_EMAILS,
+});
 
 // The bucket key MUST be the same spelling verifyCredentials looks the user up
 // by. Keying on `.toLowerCase()` alone while the lookup also trimmed meant
@@ -66,35 +70,19 @@ function throttleKey(email: string): string {
   return normalizeEmail(email);
 }
 function isLockedOut(email: string): boolean {
-  const a = attempts.get(throttleKey(email));
-  return !!a && a.lockedUntil > Date.now();
+  return throttle.isLockedOut(throttleKey(email));
 }
 // Seconds until the per-email lockout lifts (0 when not locked). The 429
 // carries this as Retry-After so a client (or a scripted login retry loop)
 // backs off for the ACTUAL remaining time instead of the worst-case 15 min.
-function lockoutRetryAfterSec(email: string, now = Date.now()): number {
-  const a = attempts.get(throttleKey(email));
-  if (!a || a.lockedUntil <= now) return 0;
-  return Math.max(1, Math.ceil((a.lockedUntil - now) / 1000));
+function lockoutRetryAfterSec(email: string): number {
+  return throttle.retryAfterSec(throttleKey(email));
 }
 function recordFailure(email: string): void {
-  const key = throttleKey(email);
-  const a = attempts.get(key) ?? { count: 0, lockedUntil: 0 };
-  a.count++;
-  if (a.count >= MAX_ATTEMPTS) {
-    a.lockedUntil = Date.now() + LOCKOUT_MS;
-    a.count = 0;
-  }
-  attempts.set(key, a);
-  if (attempts.size > MAX_TRACKED_EMAILS) {
-    const now = Date.now();
-    for (const [tracked, state] of attempts) {
-      if (tracked !== key && state.lockedUntil <= now) attempts.delete(tracked);
-    }
-  }
+  throttle.recordFailure(throttleKey(email));
 }
 function clearFailures(email: string): void {
-  attempts.delete(throttleKey(email));
+  throttle.clear(throttleKey(email));
 }
 
 function bearer(req: Request): string | undefined {
