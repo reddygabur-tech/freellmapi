@@ -333,6 +333,19 @@ function toGeminiToolConfig(toolChoice?: ChatToolChoice): { functionCallingConfi
 }
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB cap on fetched/inlined images
+// Per-request bounds on caller-supplied image URLs: how many are fetched and
+// how many bytes all of them may add up to. Images are fetched one at a time.
+const MAX_IMAGE_URLS_PER_REQUEST = 16;
+const MAX_TOTAL_IMAGE_BYTES = 32 * 1024 * 1024;
+
+interface ImageFetchBudget {
+  urls: number;
+  bytes: number;
+}
+
+function newImageFetchBudget(): ImageFetchBudget {
+  return { urls: MAX_IMAGE_URLS_PER_REQUEST, bytes: MAX_TOTAL_IMAGE_BYTES };
+}
 
 // Pull the URL out of an OpenAI image content block. Accepts both the object
 // form `{ image_url: { url } }` and the shorthand `{ image_url: '...' }`.
@@ -382,7 +395,34 @@ function imageMimeType(contentType: string | null, buf: Buffer): string | null {
 // DNS answer cannot rebind it. Redirects are followed by hand for that reason,
 // a few hops at most, since image hosts and CDNs often redirect. Returns null
 // when blocked, failed, too large or not an image.
-async function fetchImageChecked(rawUrl: string): Promise<{ mimeType: string; data: string } | null> {
+// Stream a response body, cancelling it as soon as it passes maxBytes so a
+// chunked response without Content-Length is never buffered past the cap.
+// Every byte read is charged to the request budget, even when the body is
+// later rejected (too large, empty, not an image).
+async function readBodyCapped(body: ReadableStream<Uint8Array>, maxBytes: number, budget: ImageFetchBudget): Promise<Buffer | null> {
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.length;
+      budget.bytes -= value.length;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, size);
+}
+
+async function fetchImageChecked(rawUrl: string, budget: ImageFetchBudget): Promise<{ mimeType: string; data: string } | null> {
+  const maxBytes = Math.min(MAX_IMAGE_BYTES, budget.bytes);
   let url = rawUrl;
   const signal = AbortSignal.timeout(30_000);
   for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
@@ -410,12 +450,12 @@ async function fetchImageChecked(rawUrl: string): Promise<{ mimeType: string; da
         return null;
       }
       const declared = Number(res.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+      if (!res.body || (Number.isFinite(declared) && declared > maxBytes)) {
         await res.body?.cancel().catch(() => {});
         return null;
       }
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
+      const buf = await readBodyCapped(res.body, maxBytes, budget);
+      if (!buf || buf.length === 0) return null;
       const mimeType = imageMimeType(res.headers.get('content-type'), buf);
       if (!mimeType) return null;
       return { mimeType, data: buf.toString('base64') };
@@ -430,7 +470,7 @@ async function fetchImageChecked(rawUrl: string): Promise<{ mimeType: string; da
 // directly; for `http(s)` URLs we fetch and inline because the Gemini API does
 // not fetch external URLs itself. The fetch goes through fetchImageChecked
 // above, and the size is capped. Returns null (part skipped) on any failure.
-async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; data: string } | null> {
+async function imageUrlToInlineData(url: string, budget: ImageFetchBudget): Promise<{ mimeType: string; data: string } | null> {
   const dataMatch = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
   if (dataMatch) {
     const mimeType = dataMatch[1] || 'application/octet-stream';
@@ -442,8 +482,10 @@ async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; da
     return { mimeType, data };
   }
   if (/^https?:\/\//i.test(url)) {
+    if (budget.urls <= 0 || budget.bytes <= 0) return null;
+    budget.urls--;
     try {
-      return await fetchImageChecked(url);
+      return await fetchImageChecked(url, budget);
     } catch {
       return null;
     }
@@ -453,7 +495,7 @@ async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; da
 
 // Build Gemini parts for a user message: joined text first, then any images as
 // inlineData. Non-array content (string/null) collapses to a single text part.
-async function userContentToParts(content: ChatMessage['content']): Promise<GeminiPart[]> {
+async function userContentToParts(content: ChatMessage['content'], budget: ImageFetchBudget): Promise<GeminiPart[]> {
   const parts: GeminiPart[] = [];
   const text = contentToString(content);
   if (text.length > 0) parts.push({ text });
@@ -464,7 +506,7 @@ async function userContentToParts(content: ChatMessage['content']): Promise<Gemi
       if (type !== 'image_url' && type !== 'image') continue;
       const url = extractImageUrl(block);
       if (!url) continue;
-      const inlineData = await imageUrlToInlineData(url);
+      const inlineData = await imageUrlToInlineData(url, budget);
       if (inlineData) parts.push({ inlineData });
     }
   }
@@ -493,70 +535,76 @@ async function toGeminiContents(messages: ChatMessage[]): Promise<{
     }
   }
 
-  const contents = (await Promise.all(messages
-    .filter(m => m.role !== 'system')
-    .map(async (m): Promise<{ role: 'user' | 'model'; parts: GeminiPart[] } | null> => {
-      if (m.role === 'assistant') {
-        const parts: GeminiPart[] = [];
+  const imageBudget = newImageFetchBudget();
+  const toContent = async (m: ChatMessage): Promise<{ role: 'user' | 'model'; parts: GeminiPart[] } | null> => {
+    if (m.role === 'assistant') {
+      const parts: GeminiPart[] = [];
 
-        const assistantText = contentToString(m.content);
-        if (assistantText.length > 0) {
-          parts.push({ text: assistantText });
-        }
-
-        for (const call of m.tool_calls ?? []) {
-          // Prefer a signature the client preserved; otherwise recover the one
-          // we cached when this call was first produced (OpenAI-format clients
-          // drop the field, so this is the common path for Gemini multi-turn).
-          // If neither is available, fall back to Google's documented dummy
-          // sentinel so a signature-less replay still passes the strict 400
-          // check (parallel calls get it on every part — harmless, since the
-          // sentinel means "skip validation").
-          const known = call.thought_signature ?? recallThoughtSig(call.id, call.function.name, call.function.arguments);
-          if (!known) noteDummyThoughtSignature(call.function.name);
-          const sig = known ?? DUMMY_THOUGHT_SIGNATURE;
-          parts.push({
-            thoughtSignature: sig,
-            functionCall: {
-              id: call.id,
-              name: call.function.name,
-              args: safeParseObject(call.function.arguments),
-            },
-          });
-        }
-
-        if (parts.length === 0) return null;
-        return {
-          role: 'model',
-          parts,
-        };
+      const assistantText = contentToString(m.content);
+      if (assistantText.length > 0) {
+        parts.push({ text: assistantText });
       }
 
-      if (m.role === 'tool') {
-        const toolCallId = m.tool_call_id;
-        if (!toolCallId) return null;
-
-        const toolName = m.name ?? toolNameByCallId.get(toolCallId) ?? 'tool';
-        const response = safeParseObject(contentToString(m.content));
-
-        return {
-          role: 'user',
-          parts: [{
-            functionResponse: {
-              id: toolCallId,
-              name: toolName,
-              response,
-            },
-          }],
-        };
+      for (const call of m.tool_calls ?? []) {
+        // Prefer a signature the client preserved; otherwise recover the one
+        // we cached when this call was first produced (OpenAI-format clients
+        // drop the field, so this is the common path for Gemini multi-turn).
+        // If neither is available, fall back to Google's documented dummy
+        // sentinel so a signature-less replay still passes the strict 400
+        // check (parallel calls get it on every part — harmless, since the
+        // sentinel means "skip validation").
+        const known = call.thought_signature ?? recallThoughtSig(call.id, call.function.name, call.function.arguments);
+        if (!known) noteDummyThoughtSignature(call.function.name);
+        const sig = known ?? DUMMY_THOUGHT_SIGNATURE;
+        parts.push({
+          thoughtSignature: sig,
+          functionCall: {
+            id: call.id,
+            name: call.function.name,
+            args: safeParseObject(call.function.arguments),
+          },
+        });
       }
+
+      if (parts.length === 0) return null;
+      return {
+        role: 'model',
+        parts,
+      };
+    }
+
+    if (m.role === 'tool') {
+      const toolCallId = m.tool_call_id;
+      if (!toolCallId) return null;
+
+      const toolName = m.name ?? toolNameByCallId.get(toolCallId) ?? 'tool';
+      const response = safeParseObject(contentToString(m.content));
 
       return {
         role: 'user',
-        parts: await userContentToParts(m.content),
+        parts: [{
+          functionResponse: {
+            id: toolCallId,
+            name: toolName,
+            response,
+          },
+        }],
       };
-    })))
-    .filter((entry): entry is { role: 'user' | 'model'; parts: GeminiPart[] } => entry !== null);
+    }
+
+    return {
+      role: 'user',
+      parts: await userContentToParts(m.content, imageBudget),
+    };
+  };
+
+  // Sequential, so image downloads never run in parallel across messages.
+  const contents: GeminiContent[] = [];
+  for (const m of messages) {
+    if (m.role === 'system') continue;
+    const entry = await toContent(m);
+    if (entry) contents.push(entry);
+  }
 
   return {
     contents,
