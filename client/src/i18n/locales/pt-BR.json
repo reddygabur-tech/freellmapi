@@ -729,6 +729,7 @@
     "capEditHint": "Os limites são redefinidos no dia 1 às 00:00 UTC. Deixe em branco para ilimitado.",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "Digite a senha do painel para alterar para onde as solicitações aos provedores são enviadas.",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "{requests} solicitações, {tokens} tokens este mês",

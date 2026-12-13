@@ -729,6 +729,7 @@
     "capEditHint": "Sınırlar her ayın 1'inde 00:00 UTC'de sıfırlanır. Sınırsız için boş bırakın.",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "Sağlayıcı isteklerinin nereye gönderileceğini değiştirmek için pano parolanızı girin.",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "Bu ay {requests} istek, {tokens} token",

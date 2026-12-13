@@ -729,6 +729,7 @@
     "capEditHint": "ขีดจำกัดจะรีเซ็ตวันที่ 1 เวลา 00:00 UTC เว้นว่างไว้หากไม่จำกัด",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "ป้อนรหัสผ่านแดชบอร์ดเพื่อเปลี่ยนปลายทางที่ส่งคำขอไปยังผู้ให้บริการ",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "เดือนนี้ {requests} คำขอ {tokens} โทเคน",
