@@ -464,14 +464,204 @@ export function deleteBackup(db: Db, id: number): void {
   db.prepare('DELETE FROM backups WHERE id = ?').run(id);
 }
 
-/** Statements naming a table the dump policy excludes. A dump this server
- *  wrote never contains them, so hitting this means the file was edited or
- *  produced elsewhere — and restoring it would overwrite the operator's own
- *  accounts and sessions. */
-const EXCLUDED_STATEMENT_RE = new RegExp(
-  `\\b(?:INSERT\\s+INTO|DELETE\\s+FROM|UPDATE|DROP\\s+TABLE)\\s+"?(?:${[...EXCLUDED_TABLES].join('|')})"?\\b`,
-  'i',
-);
+/* ------------------------------------------------------------------ */
+/* Restore validation                                                 */
+/* ------------------------------------------------------------------ */
+
+type DumpToken =
+  | { kind: 'word' | 'ident' | 'punct'; text: string }
+  | { kind: 'string' | 'blob' | 'number' | 'end' | 'eof' };
+
+const DUMP_WORD_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*/y;
+const DUMP_NUMBER_RE = /0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/y;
+
+class DumpRejected extends Error {}
+
+/** Splits a dump into tokens the way SQLite's own tokenizer does: comments
+ *  and whitespace are skipped, string and blob literals are opaque, and
+ *  quoted identifiers are unquoted. Anything inside a literal is data, so it
+ *  can never be mistaken for a statement keyword or a statement boundary. */
+class DumpLexer {
+  private pos = 0;
+
+  constructor(private readonly sql: string) {}
+
+  next(): DumpToken {
+    const s = this.sql;
+    for (;;) {
+      if (this.pos >= s.length) return { kind: 'eof' };
+      const c = s[this.pos];
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r') {
+        this.pos += 1;
+      } else if (c === '-' && s[this.pos + 1] === '-') {
+        const nl = s.indexOf('\n', this.pos);
+        this.pos = nl < 0 ? s.length : nl + 1;
+      } else if (c === '/' && s[this.pos + 1] === '*') {
+        const end = s.indexOf('*/', this.pos + 2);
+        if (end < 0) throw new DumpRejected('unterminated comment');
+        this.pos = end + 2;
+      } else {
+        break;
+      }
+    }
+
+    const c = s[this.pos];
+    if (c === ';') {
+      this.pos += 1;
+      return { kind: 'end' };
+    }
+    if (c === "'") {
+      this.readQuoted("'");
+      return { kind: 'string' };
+    }
+    if ((c === 'x' || c === 'X') && s[this.pos + 1] === "'") {
+      this.pos += 1;
+      this.readQuoted("'");
+      return { kind: 'blob' };
+    }
+    if (c === '"' || c === '`') {
+      return { kind: 'ident', text: this.readQuoted(c) };
+    }
+    if (c === '[') {
+      const end = s.indexOf(']', this.pos + 1);
+      if (end < 0) throw new DumpRejected('unterminated identifier');
+      const text = s.slice(this.pos + 1, end);
+      this.pos = end + 1;
+      return { kind: 'ident', text };
+    }
+    for (const [re, kind] of [[DUMP_NUMBER_RE, 'number'], [DUMP_WORD_RE, 'word']] as const) {
+      re.lastIndex = this.pos;
+      const match = re.exec(s);
+      if (match) {
+        this.pos = re.lastIndex;
+        return kind === 'number' ? { kind } : { kind, text: match[0] };
+      }
+    }
+    this.pos += 1;
+    return { kind: 'punct', text: c };
+  }
+
+  /** Consumes a literal opened by `quote` at the cursor, where a doubled quote
+   *  is an escaped one, and returns its unescaped contents. */
+  private readQuoted(quote: string): string {
+    const s = this.sql;
+    const start = this.pos + 1;
+    let from = start;
+    for (;;) {
+      const close = s.indexOf(quote, from);
+      if (close < 0) throw new DumpRejected('unterminated quoted text');
+      if (s[close + 1] === quote) {
+        from = close + 2;
+        continue;
+      }
+      this.pos = close + 1;
+      return s.slice(start, close).split(quote + quote).join(quote);
+    }
+  }
+}
+
+function isKeyword(token: DumpToken, keyword: string): boolean {
+  return token.kind === 'word' && token.text.toUpperCase() === keyword;
+}
+
+function isPunct(token: DumpToken, text: string): boolean {
+  return token.kind === 'punct' && token.text === text;
+}
+
+/**
+ * Restore runs the dump as SQL, so every statement in it is checked against
+ * the only shapes `sqliteDump` writes, each aimed at a table the header lists
+ * and the dump policy allows:
+ *
+ *   CREATE TABLE IF NOT EXISTS <table> (...)
+ *   DELETE FROM <table>
+ *   INSERT INTO <table> (<columns>) VALUES (<literals>), ...
+ *
+ * The check runs on SQLite tokens rather than the raw text, so stored values
+ * such as a logged User-Agent of "update users" stay data and never block a
+ * restore, while a hand-edited statement that writes to the accounts table
+ * (or anywhere else) is still refused.
+ */
+function assertRestorableStatements(sql: string, tables: readonly string[]): void {
+  const allowed = new Set(tables.filter(isBackupableTable));
+  const lexer = new DumpLexer(sql);
+  let statement = 0;
+
+  const refuse = (reason: string): never => {
+    throw new DumpRejected(`statement ${statement}: ${reason}`);
+  };
+  const expectKeyword = (keyword: string): void => {
+    if (!isKeyword(lexer.next(), keyword)) refuse(`expected ${keyword}`);
+  };
+  const expectPunct = (text: string, token: DumpToken = lexer.next()): void => {
+    if (!isPunct(token, text)) refuse(`expected "${text}"`);
+  };
+  const expectEnd = (token: DumpToken = lexer.next()): void => {
+    if (token.kind !== 'end' && token.kind !== 'eof') refuse('unexpected trailing text');
+  };
+  const readTable = (): void => {
+    const token = lexer.next();
+    if (token.kind !== 'word' && token.kind !== 'ident') refuse('expected a table name');
+    const name = (token as { text: string }).text;
+    if (isExcludedTable(name)) {
+      throw httpError(`This backup writes to ${name}, which backups never include. Refusing to restore it.`, 400);
+    }
+    if (!allowed.has(name)) refuse(`table ${JSON.stringify(name)} is not part of this backup`);
+  };
+  const readValue = (): void => {
+    let token = lexer.next();
+    if (isPunct(token, '-') || isPunct(token, '+')) {
+      token = lexer.next();
+      if (token.kind !== 'number') refuse('expected a number');
+      return;
+    }
+    if (token.kind === 'string' || token.kind === 'blob' || token.kind === 'number' || isKeyword(token, 'NULL')) return;
+    refuse('expected a literal value');
+  };
+
+  for (;;) {
+    const first = lexer.next();
+    if (first.kind === 'eof') return;
+    if (first.kind === 'end') continue;
+    statement += 1;
+
+    if (isKeyword(first, 'DELETE')) {
+      expectKeyword('FROM');
+      readTable();
+      expectEnd();
+    } else if (isKeyword(first, 'CREATE')) {
+      for (const keyword of ['TABLE', 'IF', 'NOT', 'EXISTS']) expectKeyword(keyword);
+      readTable();
+      expectPunct('(');
+      let token = lexer.next();
+      while (token.kind !== 'end' && token.kind !== 'eof') token = lexer.next();
+    } else if (isKeyword(first, 'INSERT')) {
+      expectKeyword('INTO');
+      readTable();
+      expectPunct('(');
+      let token: DumpToken;
+      do {
+        const column = lexer.next();
+        if (column.kind !== 'word' && column.kind !== 'ident') refuse('expected a column name');
+        token = lexer.next();
+      } while (isPunct(token, ','));
+      expectPunct(')', token);
+      expectKeyword('VALUES');
+      do {
+        expectPunct('(');
+        do {
+          readValue();
+          token = lexer.next();
+        } while (isPunct(token, ','));
+        expectPunct(')', token);
+        token = lexer.next();
+      } while (isPunct(token, ','));
+      expectEnd(token);
+    } else {
+      refuse('not a statement a backup writes');
+    }
+  }
+}
 
 export interface RestoreResult {
   backup: BackupMeta;
@@ -519,9 +709,20 @@ export function restoreBackup(db: Db, id: number): RestoreResult {
   }
 
   const offending = header.tables.find(isExcludedTable);
-  if (offending || EXCLUDED_STATEMENT_RE.test(sql)) {
+  if (offending) {
+    throw httpError(`This backup writes to ${offending}, which backups never include. Refusing to restore it.`, 400);
+  }
+  // SQLite stops reading SQL at a NUL byte, so text past one would never be
+  // what was validated.
+  if (sql.includes('\0')) {
+    throw httpError('This backup contains a NUL byte, which a freellmapi backup never writes. Refusing to restore it.', 400);
+  }
+  try {
+    assertRestorableStatements(sql, header.tables);
+  } catch (err) {
+    if (!(err instanceof DumpRejected)) throw err;
     throw httpError(
-      `This backup writes to ${offending ?? 'an account or session table'}, which backups never include. Refusing to restore it.`,
+      `This backup contains SQL a freellmapi backup never writes (${err.message}). Refusing to restore it.`,
       400,
     );
   }

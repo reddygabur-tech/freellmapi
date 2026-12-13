@@ -7,6 +7,8 @@ import { createApp } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
 import { mintDashboardToken, isGatedApiPath } from '../helpers/auth.js';
 import { createBackup, restoreBackup } from '../../services/backups.js';
+import { clientContextMiddleware } from '../../lib/client-context.js';
+import { logRequest } from '../../lib/request-log.js';
 
 let dashToken = '';
 let dataDir = '';
@@ -229,6 +231,66 @@ describe('Backups API', () => {
     const restored = await request(app, 'POST', `/api/backups/${created.body.backup.id}/restore`);
     expect(restored.status).toBe(400);
     expect((getDb().prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n).toBeGreaterThan(0);
+  });
+
+  it('restores a full backup whose logged data looks like SQL against the accounts tables', () => {
+    const db = getDb();
+    const userAgent = 'update users';
+    const error = `boom'); DELETE FROM "users"; INSERT INTO users VALUES (1); -- /* UPDATE sessions */`;
+    const req = { headers: { 'user-agent': userAgent }, ip: '127.0.0.1', socket: {} } as unknown as Parameters<typeof clientContextMiddleware>[0];
+    clientContextMiddleware(req, {} as Parameters<typeof clientContextMiddleware>[1], () => {
+      logRequest('groq', 'backup-ua-test', null, 'error', 0, 0, 1, error);
+    });
+    const logged = () => db.prepare("SELECT client_user_agent, error FROM requests WHERE model_id = 'backup-ua-test'").all();
+    expect(logged()).toEqual([{ client_user_agent: userAgent, error }]);
+
+    const full = createBackup(db);
+    expect(fs.readFileSync(dumpPath(full.id), 'utf8')).toContain(`'${userAgent}'`);
+    expect(() => restoreBackup(db, full.id)).not.toThrow();
+    expect(logged()).toEqual([{ client_user_agent: userAgent, error }]);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n).toBeGreaterThan(0);
+  });
+
+  it('refuses hand-edited statements that write outside the backed-up tables', () => {
+    const db = getDb();
+    const users = () => (db.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n;
+    const usersBefore = users();
+    const modelsBefore = modelCount();
+    const edits = [
+      'INSERT INTO "users" ("id") VALUES (999);',
+      'INSERT INTO [users] ("id") VALUES (999);',
+      'INSERT INTO `users` ("id") VALUES (999);',
+      'UPDATE users SET username = \'x\';',
+      'INSERT OR REPLACE INTO "users" ("id") VALUES (999);',
+      'REPLACE INTO users ("id") VALUES (999);',
+      'DELETE FROM main.users;',
+      'DELETE FROM "main"."models";',
+      'DELETE FROM "migrations";',
+      'DROP TABLE "models";',
+      'DELETE FROM "models" WHERE 1;',
+      'INSERT INTO "requests" ("error") SELECT username FROM users;',
+      'INSERT INTO "requests" ("error") VALUES ((SELECT username FROM users));',
+      'CREATE TABLE IF NOT EXISTS "models" AS SELECT * FROM users;',
+      'CREATE TRIGGER t AFTER INSERT ON models BEGIN DELETE FROM users; END;',
+      'ATTACH DATABASE \'other.db\' AS other;',
+      'DELETE FROM "x\'"; DELETE FROM "models"; --\';',
+      'DELETE FROM "models"\0; DELETE FROM users;',
+    ];
+    for (const edit of edits) {
+      const backup = createBackup(db);
+      const file = dumpPath(backup.id);
+      fs.writeFileSync(file, `${fs.readFileSync(file, 'utf8')}${edit}\n`, 'utf8');
+      let status: number | undefined;
+      try {
+        restoreBackup(db, backup.id);
+      } catch (err) {
+        status = (err as { status?: number }).status;
+        expect((err as Error).message, edit).toMatch(/Refusing to restore it/);
+      }
+      expect(status, edit).toBe(400);
+      expect(users(), edit).toBe(usersBefore);
+      expect(modelCount(), edit).toBe(modelsBefore);
+    }
   });
 
   it('rejects a backup path outside the database directory', async () => {
