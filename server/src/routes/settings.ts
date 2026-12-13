@@ -28,6 +28,7 @@ import { getHeadroomThresholds, setHeadroomThresholds, getTaskWeightShare, setTa
 import { MCP_ENABLED_SETTING, isMcpServerEnabled } from './mcp.js';
 import { z } from 'zod';
 import { getAppVersion } from '../lib/app-version.js';
+import { passesReauth } from '../lib/reauth.js';
 import {
   UNIFIED_MAX_TOKENS_SETTING,
   UNIFIED_MAX_TOKENS_AUTO,
@@ -515,6 +516,17 @@ function proxyUrlError(proxyUrl: string, proxyMode: ProxyMode): string | undefin
   return undefined;
 }
 
+// The global proxy carries every provider request, and in fetch-relay mode the
+// relay reads each request's provider API key in the clear. Pointing it
+// somewhere new is the same privilege as revealing those keys, so it needs the
+// password like reveal and export (lib/reauth.ts). Re-sending the URL and mode
+// already in effect — the dashboard sends both with every Save, including a
+// token-only change — moves no traffic and needs no re-check.
+function changesProxyRoute(proxyUrl: string | undefined, proxyMode: ProxyMode | undefined): boolean {
+  if (typeof proxyUrl === 'string' && proxyUrl.trim() !== getProxyUrl()) return true;
+  return proxyMode !== undefined && proxyMode !== getProxyMode();
+}
+
 // Set the proxy settings. Accepts partial updates.
 settingsRouter.put('/proxy', (req: Request, res: Response) => {
   const { proxyUrl, proxyMode, fetchRelayToken, enabled, bypassPlatforms } = req.body as {
@@ -545,6 +557,8 @@ settingsRouter.put('/proxy', (req: Request, res: Response) => {
       return;
     }
   }
+
+  if (changesProxyRoute(proxyUrl, proxyMode) && !passesReauth(req, res, 'change the outbound proxy')) return;
 
   // --- proxyUrl ---
   if (typeof proxyUrl === 'string') {
@@ -651,12 +665,25 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
     res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
     return;
   }
+  // The saved relay token authenticates this install to the SAVED relay. A
+  // draft URL is whatever the caller typed, so sending the saved token there
+  // would hand the credential to any server a session holder names. The token
+  // only goes to a different URL after the password re-check; otherwise the
+  // caller has to type the token for the relay it is testing.
+  let relayToken = '';
+  if (mode === 'fetch-relay') {
+    const suppliedToken = typeof fetchRelayToken === 'string' ? fetchRelayToken.trim() : '';
+    if (suppliedToken) {
+      relayToken = suppliedToken;
+    } else if (getFetchRelayToken()) {
+      if (url !== getProxyUrl() && !passesReauth(req, res, 'send the saved relay token to a new relay URL')) return;
+      relayToken = getFetchRelayToken();
+    }
+  }
   const result = await probeProxyUrl(proxyUrl, {
     targetUrl: proxyProbeTarget(),
     mode,
-    relayToken: typeof fetchRelayToken === 'string' && fetchRelayToken.trim()
-      ? fetchRelayToken.trim()
-      : getFetchRelayToken(),
+    relayToken,
   });
   res.json(result);
 });

@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { getSetting, initDb } from '../../db/index.js';
 import { mintDashboardToken } from '../helpers/auth.js';
-import { applyFetchRelayToken, applyProxyMode, applyProxyUrl } from '../../lib/proxy.js';
+import { applyFetchRelayToken, applyProxyMode, applyProxyUrl, getFetchRelayToken, getProxyMode, getProxyUrl, FETCH_RELAY_AUTH_HEADER } from '../../lib/proxy.js';
+import { resetReauthFailures } from '../../services/auth.js';
 
 // #838 falls back to the OS-wide proxy (scutil/reg/gsettings) when nothing is
 // configured in the DB or the env, so on a machine whose system proxy is set
@@ -14,13 +15,18 @@ vi.mock('node:child_process', async (importOriginal) => ({
   execFileSync: () => '',
 }));
 
-async function request(app: Express, method: string, path: string, body: any, token: string) {
+// The owner re-enters the dashboard password (mintDashboardToken's) by default,
+// because changing where the proxy points requires it. Pass `null` to send a
+// bare session, the way a stolen token would arrive.
+async function request(app: Express, method: string, path: string, body: any, token: string, password: string | null = 'password123') {
   const server = app.listen(0, '127.0.0.1');
   if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as any;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  if (password !== null) headers['x-reauth-password'] = password;
   const res = await fetch(`http://127.0.0.1:${addr.port}${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    headers,
     body: JSON.stringify(body),
   });
   const raw = await res.text();
@@ -194,5 +200,222 @@ describe('PUT /api/settings/proxy scheme validation', () => {
       applyProxyUrl('');
       await request(app, 'PUT', '/api/settings/proxy', { enabled: true }, token);
     }
+  });
+});
+
+// The global proxy carries every provider request, and a fetch relay reads each
+// one's provider API key in the clear. A stolen session must not be able to
+// point it at a server it controls, nor make the Test button hand that server
+// the saved relay token: both need the password, like key reveal and export.
+describe('outbound proxy changes require the dashboard password', () => {
+  let app: Express;
+  let token: string;
+  const SAVED_RELAY = 'https://relay.owner.example';
+  const ATTACKER_RELAY = 'https://relay.attacker.example';
+  const SAVED_TOKEN = 'saved-relay-secret';
+
+  beforeAll(() => {
+    process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    for (const name of ['PROXY_MODE', 'PROXY_URL', 'FETCH_RELAY_TOKEN', 'ALL_PROXY', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY']) {
+      delete process.env[name];
+      delete process.env[name.toLowerCase()];
+    }
+    process.env.PROXY_TEST_URL = 'https://provider.example/v1/models';
+    initDb(':memory:');
+    app = createApp();
+    token = mintDashboardToken('owner@example.com');
+  });
+
+  beforeEach(async () => {
+    resetReauthFailures();
+    const saved = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'forward',
+      proxyUrl: 'http://proxy.owner.example:8080',
+      fetchRelayToken: '',
+    }, token);
+    expect(saved.status).toBe(200);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterAll(() => {
+    delete process.env.PROXY_TEST_URL;
+    applyProxyMode('forward');
+    applyProxyUrl('');
+    applyFetchRelayToken('');
+  });
+
+  async function saveOwnerRelay() {
+    const saved = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: SAVED_RELAY,
+      fetchRelayToken: SAVED_TOKEN,
+    }, token);
+    expect(saved.status).toBe(200);
+  }
+
+  // Answers every probe sent to a relay and records the headers it carried;
+  // the test's own calls to the app pass straight through.
+  function captureRelayProbes() {
+    const realFetch = globalThis.fetch;
+    const probes: { url: string; auth: string | null }[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith('https://relay.')) {
+        probes.push({ url, auth: new Headers(init?.headers).get(FETCH_RELAY_AUTH_HEADER) });
+        return new Response('ok', { status: 200 });
+      }
+      return realFetch(input, init);
+    });
+    return probes;
+  }
+
+  it('refuses a session without the password that switches to a fetch relay', async () => {
+    const { status, body } = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: ATTACKER_RELAY,
+    }, token, null);
+
+    expect(status).toBe(403);
+    expect(body.error.type).toBe('authentication_error');
+    expect(getProxyMode()).toBe('forward');
+    expect(getProxyUrl()).toBe('http://proxy.owner.example:8080');
+    expect(getSetting('proxy_url')).toBe('http://proxy.owner.example:8080');
+    expect(getSetting('proxy_mode')).toBe('forward');
+  });
+
+  it('refuses a new proxy URL alone without the password', async () => {
+    const { status } = await request(app, 'PUT', '/api/settings/proxy', { proxyUrl: 'http://proxy.attacker.example:8080' }, token, null);
+    expect(status).toBe(403);
+    expect(getProxyUrl()).toBe('http://proxy.owner.example:8080');
+  });
+
+  it('refuses a mode switch alone without the password', async () => {
+    await request(app, 'PUT', '/api/settings/proxy', { proxyUrl: SAVED_RELAY }, token);
+    const { status } = await request(app, 'PUT', '/api/settings/proxy', { proxyMode: 'fetch-relay' }, token, null);
+    expect(status).toBe(403);
+    expect(getProxyMode()).toBe('forward');
+  });
+
+  it('refuses a wrong password', async () => {
+    const { status } = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: ATTACKER_RELAY,
+    }, token, 'not-the-password');
+    expect(status).toBe(403);
+    expect(getProxyMode()).toBe('forward');
+  });
+
+  it('lets the owner change the proxy with the password', async () => {
+    const { status, body } = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: SAVED_RELAY,
+    }, token);
+    expect(status).toBe(200);
+    expect(body.proxyMode).toBe('fetch-relay');
+    expect(body.proxyUrl).toBe(SAVED_RELAY);
+  });
+
+  it('needs no password to re-save the current URL and mode, the enabled switch, or the bypass list', async () => {
+    const resave = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'forward',
+      proxyUrl: 'http://proxy.owner.example:8080',
+    }, token, null);
+    expect(resave.status).toBe(200);
+
+    const toggled = await request(app, 'PUT', '/api/settings/proxy', { enabled: false }, token, null);
+    expect(toggled.status).toBe(200);
+    expect(toggled.body.enabled).toBe(false);
+
+    const bypass = await request(app, 'PUT', '/api/settings/proxy', { enabled: true, bypassPlatforms: ['groq'] }, token, null);
+    expect(bypass.status).toBe(200);
+    expect(bypass.body.bypassPlatforms).toEqual(['groq']);
+    await request(app, 'PUT', '/api/settings/proxy', { bypassPlatforms: [] }, token, null);
+  });
+
+  it('needs no password for a token-only change on the saved relay', async () => {
+    await saveOwnerRelay();
+    const { status, body } = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: SAVED_RELAY,
+      fetchRelayToken: 'rotated-secret',
+    }, token, null);
+    expect(status).toBe(200);
+    expect(body.fetchRelayTokenConfigured).toBe(true);
+    expect(getFetchRelayToken()).toBe('rotated-secret');
+  });
+
+  it('does not send the saved relay token to a different draft URL without the password', async () => {
+    await saveOwnerRelay();
+    const probes = captureRelayProbes();
+
+    const { status, body } = await request(app, 'POST', '/api/settings/proxy/test', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: ATTACKER_RELAY,
+    }, token, null);
+
+    expect(status).toBe(403);
+    expect(body.error.type).toBe('authentication_error');
+    expect(probes).toEqual([]);
+  });
+
+  it('sends only the caller-supplied token to a different draft URL', async () => {
+    await saveOwnerRelay();
+    const probes = captureRelayProbes();
+
+    const { status } = await request(app, 'POST', '/api/settings/proxy/test', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: ATTACKER_RELAY,
+      fetchRelayToken: 'typed-token',
+    }, token, null);
+
+    expect(status).toBe(200);
+    expect(probes).toEqual([{ url: ATTACKER_RELAY, auth: 'Bearer typed-token' }]);
+  });
+
+  it('sends no relay authorization to a draft URL when no token is saved or supplied', async () => {
+    const probes = captureRelayProbes();
+
+    const { status, body } = await request(app, 'POST', '/api/settings/proxy/test', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: ATTACKER_RELAY,
+    }, token, null);
+
+    expect(status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(probes).toEqual([{ url: ATTACKER_RELAY, auth: null }]);
+  });
+
+  it('sends the saved token to the saved relay without the password', async () => {
+    await saveOwnerRelay();
+    const probes = captureRelayProbes();
+
+    const draft = await request(app, 'POST', '/api/settings/proxy/test', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: SAVED_RELAY,
+    }, token, null);
+    const empty = await request(app, 'POST', '/api/settings/proxy/test', {}, token, null);
+
+    expect(draft.status).toBe(200);
+    expect(empty.status).toBe(200);
+    expect(probes).toEqual([
+      { url: SAVED_RELAY, auth: `Bearer ${SAVED_TOKEN}` },
+      { url: SAVED_RELAY, auth: `Bearer ${SAVED_TOKEN}` },
+    ]);
+  });
+
+  it('lets the owner test a new relay URL with the saved token after the password', async () => {
+    await saveOwnerRelay();
+    const probes = captureRelayProbes();
+
+    const { status } = await request(app, 'POST', '/api/settings/proxy/test', {
+      proxyMode: 'fetch-relay',
+      proxyUrl: 'https://relay.owner-new.example',
+    }, token);
+
+    expect(status).toBe(200);
+    expect(probes).toEqual([{ url: 'https://relay.owner-new.example', auth: `Bearer ${SAVED_TOKEN}` }]);
   });
 });

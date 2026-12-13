@@ -14,6 +14,11 @@ import { PLATFORMS } from './shared'
 import { GroupLabelField } from './group-label-field'
 import { capUsage } from './cap-usage'
 
+// #786: the desktop build has no user-set password, and its server skips the
+// re-check for local requests, so only the web build asks for one.
+const isDesktopApp = typeof window !== 'undefined'
+  && (window as Window & { __FREEAPI_DESKTOP__?: boolean }).__FREEAPI_DESKTOP__ === true
+
 type UpdateBody = {
   label?: string
   key?: string
@@ -107,6 +112,10 @@ export function EditKeyDialog({
   // masked password can never be submitted back over the real one.
   const [proxyUrl, setProxyUrl] = useState('')
   const [clearProxy, setClearProxy] = useState(false)
+  // A new per-key proxy carries this key's requests, so the server re-checks
+  // the password for it, like reveal and export. Clearing it needs none.
+  const [password, setPassword] = useState('')
+  const proxyNeedsPassword = !isDesktopApp && Boolean(proxyUrl.trim())
 
   const needsAccountId = apiKey.platform === 'cloudflare'
   // Every row takes a credential, including the anonymous row of a
@@ -134,7 +143,12 @@ export function EditKeyDialog({
 
   const updateKey = useMutation({
     mutationFn: (body: UpdateBody) =>
-      apiFetch(`/api/keys/${apiKey.id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+      apiFetch(`/api/keys/${apiKey.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+        ...(body.proxyUrl && proxyNeedsPassword ? { headers: { 'x-reauth-password': password } } : {}),
+      }),
+    onError: () => setPassword(''),
     onSuccess: () => {
       for (const key of ['keys', 'health']) queryClient.invalidateQueries({ queryKey: [key] })
       invalidateSearchQueries(queryClient)
@@ -148,6 +162,7 @@ export function EditKeyDialog({
       setAttempted(true)
       return
     }
+    if (proxyNeedsPassword && !password) return
 
     const body: UpdateBody = {}
     if (label !== apiKey.label) body.label = label
@@ -267,6 +282,21 @@ export function EditKeyDialog({
             </p>
           </div>
 
+          {proxyNeedsPassword && (
+            <div className="space-y-1.5">
+              <Label className="text-xs" htmlFor="edit-key-proxy-password">{t('auth.password')}</Label>
+              <Input
+                id="edit-key-proxy-password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={e => setPassword(e.target.value)}
+                className="text-xs"
+              />
+              <p className="text-[11px] text-muted-foreground">{t('keys.proxyReauthHint')}</p>
+            </div>
+          )}
+
           {/* Monthly budget (#1158) stays one collapsed line; it opens by
               default only when a cap is already set, so a cap is never hidden. */}
           <details className="group" open={Boolean(apiKey.monthlyRequestCap || apiKey.monthlyTokenCap) || undefined}>
@@ -329,7 +359,7 @@ export function EditKeyDialog({
             <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" size="sm" disabled={!hasChanges || updateKey.isPending}>
+            <Button type="submit" size="sm" disabled={!hasChanges || updateKey.isPending || (proxyNeedsPassword && !password)}>
               {updateKey.isPending ? t('common.saving') : t('common.save')}
             </Button>
           </div>

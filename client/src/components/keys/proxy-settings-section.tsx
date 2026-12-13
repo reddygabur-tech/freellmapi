@@ -21,6 +21,11 @@ interface ProxySettings {
   active: boolean
 }
 
+// #786: the desktop build has no user-set password, and its server skips the
+// re-check for local requests, so only the web build asks for one.
+const isDesktopApp = typeof window !== 'undefined'
+  && (window as Window & { __FREEAPI_DESKTOP__?: boolean }).__FREEAPI_DESKTOP__ === true
+
 /** Host of a probe target, for display. Falls back to the raw value so a
  *  malformed override still shows something rather than vanishing. */
 function hostOf(url: string): string {
@@ -34,6 +39,8 @@ export function ProxySettingsSection() {
   const [proxyMode, setProxyMode] = useState<ProxyMode>('forward')
   const [fetchRelayToken, setFetchRelayToken] = useState('')
   const [fetchRelayTokenChanged, setFetchRelayTokenChanged] = useState(false)
+  // Never outlives a save or a failed attempt.
+  const [password, setPassword] = useState('')
 
   const { data, isError } = useQuery<ProxySettings>({
     queryKey: ['proxy-url'],
@@ -60,25 +67,39 @@ export function ProxySettingsSection() {
     }
   }, [data?.proxyUrl, data?.proxyMode])
 
+  // Pointing the proxy somewhere new hands that server every provider request
+  // (a relay reads the API keys in them), so the server re-checks the password
+  // for it, like key reveal and export. So does testing a new relay URL with
+  // the saved relay token instead of a typed one.
+  const routeChanged = Boolean(data) && (proxyUrl.trim() !== data?.proxyUrl || proxyMode !== data?.proxyMode)
+  const testUsesSavedTokenElsewhere = proxyMode === 'fetch-relay'
+    && !fetchRelayToken.trim()
+    && Boolean(data?.fetchRelayTokenConfigured)
+    && (proxyUrl.trim() || data?.proxyUrl) !== data?.proxyUrl
+  const askPassword = !isDesktopApp && (routeChanged || testUsesSavedTokenElsewhere)
+  const reauthHeaders = askPassword && password ? { 'x-reauth-password': password } : undefined
+
   const saveProxy = useMutation({
     meta: { silenceToast: true },
-    mutationFn: (body: { proxyUrl?: string; proxyMode?: ProxyMode; fetchRelayToken?: string; enabled?: boolean; bypassPlatforms?: string[] }) =>
-      apiFetch<ProxySettings>('/api/settings/proxy', { method: 'PUT', body: JSON.stringify(body) }),
+    mutationFn: ({ headers, ...body }: { proxyUrl?: string; proxyMode?: ProxyMode; fetchRelayToken?: string; enabled?: boolean; bypassPlatforms?: string[]; headers?: Record<string, string> }) =>
+      apiFetch<ProxySettings>('/api/settings/proxy', { method: 'PUT', body: JSON.stringify(body), headers }),
     onSuccess: (result: ProxySettings) => {
       queryClient.invalidateQueries({ queryKey: ['proxy-url'] })
       setProxyUrl(result.proxyUrl)
       setProxyMode(result.proxyMode)
       setFetchRelayToken('')
       setFetchRelayTokenChanged(false)
+      setPassword('')
     },
+    onError: () => setPassword(''),
   })
 
   // #863: test the DRAFT proxy URL (or the saved one when the input is empty)
   // without saving anything. Result shown inline; failures carry the reason.
   const testProxy = useMutation({
     meta: { silenceToast: true },
-    mutationFn: (body: { proxyUrl?: string; proxyMode?: ProxyMode; fetchRelayToken?: string }) =>
-      apiFetch<{ ok: boolean; latencyMs: number; status?: number; error?: string; target?: string }>('/api/settings/proxy/test', { method: 'POST', body: JSON.stringify(body) }),
+    mutationFn: ({ headers, ...body }: { proxyUrl?: string; proxyMode?: ProxyMode; fetchRelayToken?: string; headers?: Record<string, string> }) =>
+      apiFetch<{ ok: boolean; latencyMs: number; status?: number; error?: string; target?: string }>('/api/settings/proxy/test', { method: 'POST', body: JSON.stringify(body), headers }),
   })
 
   const submit = (e: React.FormEvent) => {
@@ -87,6 +108,7 @@ export function ProxySettingsSection() {
       proxyUrl,
       proxyMode,
       ...(fetchRelayTokenChanged ? { fetchRelayToken } : {}),
+      headers: reauthHeaders,
     })
   }
 
@@ -174,23 +196,42 @@ export function ProxySettingsSection() {
               />
             </div>
           )}
+          {askPassword && (
+            <div className="space-y-1.5">
+              <Label className="text-xs" htmlFor="proxy-reauth-password">{t('auth.password')}</Label>
+              <Input
+                id="proxy-reauth-password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={e => setPassword(e.target.value)}
+                title={t('keys.proxyReauthHint')}
+                className="w-[180px] text-xs"
+              />
+            </div>
+          )}
           <Button
             type="button"
             size="sm"
             variant="outline"
-            disabled={testProxy.isPending}
+            disabled={testProxy.isPending || (!isDesktopApp && testUsesSavedTokenElsewhere && !password)}
             onClick={() => testProxy.mutate({
               proxyUrl,
               proxyMode,
               ...(fetchRelayToken ? { fetchRelayToken } : {}),
+              headers: testUsesSavedTokenElsewhere ? reauthHeaders : undefined,
             })}
           >
             {testProxy.isPending ? t('keys.testingProxy') : t('keys.testProxy')}
           </Button>
-          <Button type="submit" size="sm" disabled={saveProxy.isPending}>
+          <Button type="submit" size="sm" disabled={saveProxy.isPending || (!isDesktopApp && routeChanged && !password)}>
             {saveProxy.isPending ? t('keys.savingProxy') : t('keys.saveProxy')}
           </Button>
         </form>
+      )}
+
+      {askPassword && (
+        <p className="text-[11px] text-muted-foreground mt-2">{t('keys.proxyReauthHint')}</p>
       )}
 
       {testProxy.isSuccess && (

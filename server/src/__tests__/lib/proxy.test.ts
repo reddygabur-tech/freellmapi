@@ -7,6 +7,7 @@ import {
   applyProxyMode,
   applyProxyEnabled,
   applyProxyBypass,
+  applyFetchRelayToken,
   getProxyUrl,
   getProxyMode,
   isProxyEnabled,
@@ -1047,6 +1048,25 @@ describe('probeProxyUrl (#863)', () => {
     expect(dispatcher).toBeDefined();
     // The saved value must be untouched.
     expect(getProxyUrl()).toBe('http://saved-proxy:8080');
+  });
+
+  it('never sends the saved relay token to a different draft relay URL', async () => {
+    applyProxyUrl('https://relay.saved.example');
+    applyFetchRelayToken('saved-relay-secret');
+    try {
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+      await probeProxyUrl('https://relay.other.example', { mode: 'fetch-relay' });
+      await probeProxyUrl('', { mode: 'fetch-relay' });
+
+      const authOf = (i: number) => new Headers((fetchSpy.mock.calls[i]?.[1] as any)?.headers).get('fetch-relay-authorization');
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://relay.other.example');
+      expect(authOf(0)).toBeNull();
+      expect(fetchSpy.mock.calls[1]?.[0]).toBe('https://relay.saved.example');
+      expect(authOf(1)).toBe('Bearer saved-relay-secret');
+    } finally {
+      applyFetchRelayToken('');
+    }
   });
 
   it('falls back to the saved proxy URL when the draft is empty', async () => {

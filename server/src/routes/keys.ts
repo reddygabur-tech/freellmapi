@@ -10,7 +10,6 @@ import { getSyncState } from '../services/catalog-sync.js';
 import { encrypt, decrypt, maskKey } from '../lib/crypto.js';
 import { parseKeysFromFile, stripJsoncComments, stripTrailingCommas } from '../lib/key-parser.js';
 import { assessProviderUrl } from '../lib/url-guard.js';
-import { verifyCredentials, recordReauthFailure, clearReauthFailures } from '../services/auth.js';
 import { getActiveCooldownsForKeys, clearCooldownsForKey, clearApinexCheckinCooldownsForKey } from '../services/ratelimit.js';
 import { getMonthlyBudgetCaps, getMonthlyUsage, nextMonthResetAt } from '../services/key-budget.js';
 import { resolveCustomEndpointKey, customEndpointKeyIds, siblingEndpointKeyId, endpointHasCredential, normalizeGroupLabel, setCustomEndpointGroup } from '../services/custom-endpoint.js';
@@ -34,8 +33,8 @@ import {
 import type { Db } from '../db/types.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import { parseModelScope } from '../lib/model-scope.js';
-import { KEY_PROXY_URL_ERROR, KEY_PROXY_URL_MAX, decryptProxyUrl, encryptProxyUrl, isValidKeyProxyUrl, maskProxyUrl } from '../lib/key-proxy.js';
-import { isTrustedLocalRequest } from '../lib/loopback.js';
+import { KEY_PROXY_URL_ERROR, KEY_PROXY_URL_MAX, type EncryptedProxyColumns, decryptProxyUrl, encryptProxyUrl, isValidKeyProxyUrl, maskProxyUrl } from '../lib/key-proxy.js';
+import { passesReauth } from '../lib/reauth.js';
 
 export const keysRouter = Router();
 
@@ -592,57 +591,11 @@ keysRouter.delete('/:id/cooldowns/checkin', (req: Request, res: Response) => {
   res.json({ cleared: clearApinexCheckinCooldownsForKey(id) });
 });
 
-// Is the caller connecting from this machine? The socket peer decides, and a
-// same-host reverse proxy's own X-Forwarded-For hop can withdraw locality but
-// never grant it (lib/loopback.ts, #1884). Reading the socket alone made every
-// request through such a proxy look local. Behind TRUST_PROXY the forwarded
-// hop is required, and the Host/Origin must be local so a DNS-rebinding page
-// does not count.
-const isLocalRemote = (req: Request): boolean => isTrustedLocalRequest(req);
-
-// #786: the desktop build has no user-set password (its machine user's password
-// is random and never shown), so re-verification would lock desktop users out of
-// reading their own keys. The embedder marks the process
-// (desktop/src/server-host.ts) and the two plaintext-key endpoints below skip
-// re-auth for it — but ONLY for a request from this machine. The desktop app can
-// bind 0.0.0.0 through its LAN-access toggle, and a remote viewer on that LAN
-// still has to prove the password before it can lift a key.
-function skipsReauth(req: Request): boolean {
-  return process.env.FREEAPI_DESKTOP === '1' && isLocalRemote(req);
-}
-
-// Re-verify the dashboard password for a plaintext-key endpoint (export,
-// reveal). Wrong guesses count toward the shared strike limit, so a stolen
-// session cannot be used to test passwords until one works (#1885): the third
-// wrong password signs the session out. Returns true when the request may go on;
-// otherwise the response has been sent.
-function passesReauth(req: Request, res: Response, action: string): boolean {
-  if (skipsReauth(req)) return true;
-  const user = (req as any).user as { userId: number; email: string };
-  const password = req.headers['x-reauth-password'] as string | undefined;
-  if (!password) {
-    res.status(403).json({ error: { message: `Password verification required to ${action}`, type: 'authentication_error' } });
-    return false;
-  }
-  if (!verifyCredentials(user.email, password)) {
-    const token = req.headers.authorization?.replace(/^Bearer\s+/i, '')
-      ?? (req.headers['x-dashboard-token'] as string | undefined);
-    if (recordReauthFailure(user.userId, token)) {
-      res.status(401).json({ error: { message: 'Too many incorrect attempts. You have been signed out.', type: 'authentication_error' } });
-    } else {
-      res.status(403).json({ error: { message: `Password verification required to ${action}`, type: 'authentication_error' } });
-    }
-    return false;
-  }
-  clearReauthFailures(user.userId);
-  return true;
-}
-
 // Export keys — returns plaintext keys in the requested format.
 // GET /api/keys/export?format=json|env|csv&healthy=true
 // The response is the raw file download (Content-Type varies by format).
 // Password re-verification via x-reauth-password header is required, except for
-// a local request on the desktop build (see skipsReauth).
+// a local request on the desktop build (see skipsReauth in lib/reauth.ts).
 keysRouter.get('/export', (req: Request, res: Response) => {
   if (!passesReauth(req, res, 'export keys')) return;
   const db = getDb();
@@ -759,7 +712,7 @@ keysRouter.get('/export', (req: Request, res: Response) => {
 // the key on this row again?". Gated exactly like the export it narrows: the
 // session alone is not enough, the password has to be re-entered — except for a
 // local request on the desktop build, which has no password to re-enter (see
-// skipsReauth; a LAN client of that same desktop server still needs one).
+// skipsReauth in lib/reauth.ts; a LAN client of that same desktop server still needs one).
 keysRouter.post('/:id/reveal', (req: Request, res: Response) => {
   if (!passesReauth(req, res, 'reveal a key')) return;
 
@@ -1931,6 +1884,23 @@ keysRouter.patch('/:id', (req: Request, res: Response) => {
   }
 
   const { enabled, label, modelScope, proxyUrl, key, monthlyRequestCap, monthlyTokenCap, groupLabel } = parsed.data;
+
+  // A per-key proxy carries every request made with this key, so pointing it at
+  // a new proxy is a way to move the key's traffic somewhere the session holder
+  // chooses. Like reveal and export, that needs the password, not just a live
+  // session. Clearing the override falls back to the global proxy, which is
+  // itself password-gated, so it needs no re-check; neither does re-saving the
+  // proxy the key already has.
+  if (proxyUrl !== undefined && proxyUrl.trim()) {
+    const row = getDb().prepare('SELECT proxy_encrypted, proxy_iv, proxy_auth_tag FROM api_keys WHERE id = ?')
+      .get(id) as EncryptedProxyColumns | undefined;
+    if (!row) {
+      res.status(404).json({ error: { message: 'Key not found' } });
+      return;
+    }
+    if (decryptProxyUrl(row) !== proxyUrl.trim() && !passesReauth(req, res, 'change a key proxy')) return;
+  }
+
   const updates: string[] = [];
   const values: (string | number | null)[] = [];
   let changedKey: string | undefined;

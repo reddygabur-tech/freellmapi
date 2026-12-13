@@ -8,7 +8,9 @@ import { mintDashboardToken, isGatedApiPath } from '../helpers/auth.js';
 
 let dashToken = '';
 
-async function request(app: Express, method: string, path: string, body?: any) {
+// Pointing a key at a new proxy needs the dashboard password, so the owner
+// sends it by default. Pass `null` to send a bare session.
+async function request(app: Express, method: string, path: string, body?: any, password: string | null = 'password123') {
   const server = app.listen(0, '127.0.0.1');
   if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as any;
@@ -19,6 +21,7 @@ async function request(app: Express, method: string, path: string, body?: any) {
     headers: {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
       ...(isGatedApiPath(path) ? { Authorization: `Bearer ${dashToken}` } : {}),
+      ...(password !== null ? { 'x-reauth-password': password } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -172,6 +175,25 @@ describe('Keys API — per-key proxy override (#590)', () => {
       const patch = await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: 'ftp://proxy:21' });
       expect(patch.status).toBe(400);
       expect(decryptProxyUrl(proxyRow(id))).toBe(PROXY_WITH_CREDS);
+    });
+
+    it('refuses a new override from a session without the password', async () => {
+      const id = insertKey();
+      await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: PROXY_WITH_CREDS });
+      const patch = await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: 'http://proxy.attacker.example:8080' }, null);
+      expect(patch.status).toBe(403);
+      expect(patch.body.error.type).toBe('authentication_error');
+      expect(decryptProxyUrl(proxyRow(id))).toBe(PROXY_WITH_CREDS);
+    });
+
+    it('needs no password to re-save the same override or to clear it', async () => {
+      const id = insertKey();
+      await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: PROXY_WITH_CREDS });
+      const resave = await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: PROXY_WITH_CREDS, label: 'renamed' }, null);
+      expect(resave.status).toBe(200);
+      const cleared = await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: '' }, null);
+      expect(cleared.status).toBe(200);
+      expect(decryptProxyUrl(proxyRow(id))).toBe('');
     });
 
     it('a body naming only proxyUrl satisfies the at-least-one-field rule', async () => {
