@@ -211,6 +211,90 @@ describe('GoogleProvider', () => {
         new Response(new Uint8Array([1]), { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(9 * 1024 * 1024) } }));
       expect(parts.some((p: any) => p.inlineData)).toBe(false);
     });
+
+    // Memory-exhaustion bounds: a chunked body with no Content-Length is read
+    // only up to the cap, and a request fetches a bounded number of images,
+    // one at a time, within a total byte budget.
+    describe('download bounds', () => {
+      const MB = 1024 * 1024;
+      const imageMessage = (urls: string[]) => ({
+        role: 'user' as const,
+        content: [{ type: 'text', text: 'look' }, ...urls.map(url => ({ type: 'image_url', image_url: { url } }))] as any,
+      });
+
+      async function sendMessages(messages: any[], fetchImpl: (u: string) => Promise<Response> | Response) {
+        const spy = vi.spyOn(global, 'fetch').mockImplementation(async (input: any) => {
+          const u = String(input);
+          if (u.includes('generativelanguage.googleapis.com')) return geminiOk();
+          return fetchImpl(u);
+        });
+        await provider.chatCompletion('test-key', messages, 'gemini-2.5-flash');
+        const geminiCall = spy.mock.calls.find(c => String(c[0]).includes('generativelanguage.googleapis.com'))!;
+        return JSON.parse((geminiCall[1] as any).body).contents as Array<{ parts: any[] }>;
+      }
+
+      it('stops reading a chunked body without Content-Length once it passes 8 MB', async () => {
+        let produced = 0;
+        let cancelled = false;
+        const endless = () => new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            produced += MB;
+            controller.enqueue(new Uint8Array(MB));
+          },
+          cancel() { cancelled = true; },
+        }), { status: 200, headers: { 'content-type': 'image/png' } });
+        const { parts } = await send('http://203.0.113.5/endless.png', endless);
+        expect(parts.some((p: any) => p.inlineData)).toBe(false);
+        expect(cancelled).toBe(true);
+        expect(produced).toBeLessThanOrEqual(12 * MB);
+      });
+
+      it('inlines a chunked body under the cap', async () => {
+        const chunked = () => new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2]));
+            controller.enqueue(new Uint8Array([3]));
+            controller.close();
+          },
+        }), { status: 200, headers: { 'content-type': 'image/png' } });
+        const { parts } = await send('http://203.0.113.5/small.png', chunked);
+        expect(parts).toContainEqual({ inlineData: { mimeType: 'image/png', data: Buffer.from([1, 2, 3]).toString('base64') } });
+      });
+
+      it('fetches at most 16 image URLs per request', async () => {
+        const seen: string[] = [];
+        const urls = Array.from({ length: 40 }, (_, i) => `http://203.0.113.5/img${i}.png`);
+        const contents = await sendMessages(
+          [imageMessage(urls.slice(0, 20)), imageMessage(urls.slice(20))],
+          (u) => { seen.push(u); return png(); },
+        );
+        expect(seen).toEqual(urls.slice(0, 16));
+        const inlined = contents.flatMap(c => c.parts).filter((p: any) => p.inlineData);
+        expect(inlined.length).toBe(16);
+      });
+
+      it('downloads images one at a time across messages', async () => {
+        let active = 0;
+        let peak = 0;
+        const messages = Array.from({ length: 5 }, (_, i) => imageMessage([`http://203.0.113.5/m${i}.png`]));
+        await sendMessages(messages, async () => {
+          active++;
+          peak = Math.max(peak, active);
+          await new Promise(r => setTimeout(r, 5));
+          active--;
+          return png();
+        });
+        expect(peak).toBe(1);
+      });
+
+      it('enforces a total byte budget across all images in a request', async () => {
+        const seven = () => new Response(new Uint8Array(7 * MB), { status: 200, headers: { 'content-type': 'image/png' } });
+        const urls = Array.from({ length: 6 }, (_, i) => `http://203.0.113.5/big${i}.png`);
+        const contents = await sendMessages([imageMessage(urls)], seven);
+        const inlined = contents.flatMap(c => c.parts).filter((p: any) => p.inlineData);
+        expect(inlined.length).toBe(4);
+      });
+    });
   });
 
   it('should throw on API error', async () => {
