@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { Request, Response, NextFunction } from 'express';
 
 // Per-IP fixed-window rate limiter for the public /v1 proxy (#35, item #6).
@@ -14,13 +15,120 @@ import type { Request, Response, NextFunction } from 'express';
 
 const WINDOW_MS = 60_000;
 const DEFAULT_RPM = 120;
-// Bound the IP map so a flood of distinct (e.g. spoofed) source addresses can't
-// grow it without limit; expired entries are pruned opportunistically.
-const MAX_TRACKED_IPS = 10_000;
+// Hard cap on tracked clients so a flood of distinct source addresses can't
+// grow the map without limit or make each request scan it.
+export const MAX_TRACKED_IPS = 10_000;
 
 interface WindowState {
   count: number;
   resetAt: number;
+}
+
+function expandIPv6(addr: string): number[] | null {
+  let tail: number[] = [];
+  let head = addr;
+  const lastColon = addr.lastIndexOf(':');
+  const maybeV4 = addr.slice(lastColon + 1);
+  if (maybeV4.includes('.')) {
+    if (isIP(maybeV4) !== 4) return null;
+    const o = maybeV4.split('.').map(Number);
+    tail = [(o[0] << 8) | o[1], (o[2] << 8) | o[3]];
+    head = addr.slice(0, lastColon + 1);
+    if (head.endsWith(':') && !head.endsWith('::')) head = head.slice(0, -1);
+  }
+  const parse = (part: string) => (part === '' ? [] : part.split(':').map(h => parseInt(h, 16)));
+  const halves = head.split('::');
+  if (halves.length > 2) return null;
+  const left = parse(halves[0]);
+  const right = halves.length === 2 ? parse(halves[1]) : [];
+  const fill = 8 - tail.length - left.length - right.length;
+  if (halves.length === 1 ? fill !== 0 : fill < 0) return null;
+  const groups = [...left, ...new Array(fill).fill(0), ...right, ...tail];
+  return groups.some(g => !Number.isInteger(g) || g < 0 || g > 0xffff) ? null : groups;
+}
+
+// One IPv6 /64 is a single subscriber allocation, so key IPv6 clients by their
+// /64 prefix; IPv4-mapped IPv6 addresses collapse back to plain IPv4.
+export function rateLimitKey(raw: string | undefined): string {
+  if (!raw) return 'unknown';
+  const addr = raw.split('%')[0];
+  if (isIP(addr) !== 6) return addr;
+  const g = expandIPv6(addr);
+  if (!g) return addr;
+  if (g.slice(0, 5).every(x => x === 0) && g[5] === 0xffff) {
+    return `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+  }
+  return `${g.slice(0, 4).map(x => x.toString(16)).join(':')}::/64`;
+}
+
+// Fixed-window counters keyed by client. Windows are also queued in the order
+// they start; every window is WINDOW_MS long, so the queue head is always the
+// oldest window. Pruning expired windows and evicting the oldest one pop from
+// the head in O(1) amortised time, and the Map itself is never iterated (V8
+// leaves deleted Map slots in place, so walking it from the front would rescan
+// them on every request).
+interface QueuedWindow {
+  key: string;
+  state: WindowState;
+}
+
+export class RateWindowStore {
+  private readonly windows = new Map<string, WindowState>();
+  private queue: QueuedWindow[] = [];
+  private head = 0;
+
+  constructor(private readonly maxEntries = MAX_TRACKED_IPS) {}
+
+  get size(): number {
+    return this.windows.size;
+  }
+
+  hit(key: string, now: number): WindowState {
+    this.pruneExpired(now);
+
+    let state = this.windows.get(key);
+    if (!state || now >= state.resetAt) {
+      if (!state) {
+        while (this.windows.size >= this.maxEntries) this.evictOldest();
+      }
+      state = { count: 0, resetAt: now + WINDOW_MS };
+      this.windows.set(key, state);
+      this.queue.push({ key, state });
+    }
+    state.count += 1;
+    return state;
+  }
+
+  // Queue entries whose key has since started a new window are stale; skip them.
+  private peekLive(): QueuedWindow | undefined {
+    while (this.head < this.queue.length) {
+      const entry = this.queue[this.head];
+      if (this.windows.get(entry.key) === entry.state) return entry;
+      this.head += 1;
+    }
+    return undefined;
+  }
+
+  private popHead(entry: QueuedWindow): void {
+    this.windows.delete(entry.key);
+    this.head += 1;
+    if (this.head >= 1024 && this.head * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  private pruneExpired(now: number): void {
+    for (let entry = this.peekLive(); entry && now >= entry.state.resetAt; entry = this.peekLive()) {
+      this.popHead(entry);
+    }
+  }
+
+  private evictOldest(): void {
+    const entry = this.peekLive();
+    if (entry) this.popHead(entry);
+    else this.windows.clear();
+  }
 }
 
 function parseLimit(): number {
@@ -33,7 +141,7 @@ function parseLimit(): number {
 
 export function createProxyRateLimiter(rpmLimit?: number) {
   const limit = rpmLimit !== undefined ? Math.floor(Math.max(0, rpmLimit)) : parseLimit();
-  const windows = new Map<string, WindowState>();
+  const windows = new RateWindowStore();
 
   return function proxyRateLimit(req: Request, res: Response, next: NextFunction): void {
     if (limit === 0) {
@@ -42,20 +150,7 @@ export function createProxyRateLimiter(rpmLimit?: number) {
     }
 
     const now = Date.now();
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-
-    let state = windows.get(ip);
-    if (!state || now >= state.resetAt) {
-      state = { count: 0, resetAt: now + WINDOW_MS };
-      windows.set(ip, state);
-    }
-    state.count += 1;
-
-    if (windows.size > MAX_TRACKED_IPS) {
-      for (const [key, value] of windows) {
-        if (now >= value.resetAt) windows.delete(key);
-      }
-    }
+    const state = windows.hit(rateLimitKey(req.ip ?? req.socket.remoteAddress), now);
 
     res.setHeader('X-RateLimit-Limit', String(limit));
     res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - state.count)));
@@ -100,7 +195,7 @@ function parseAdminLimit(): number {
 
 export function createAdminRateLimiter(rpm?: number) {
   const limit = rpm !== undefined ? Math.floor(Math.max(0, rpm)) : parseAdminLimit();
-  const windows = new Map<string, WindowState>();
+  const windows = new RateWindowStore();
 
   return function adminRateLimit(req: Request, res: Response, next: NextFunction): void {
     if (limit === 0) {
@@ -109,20 +204,7 @@ export function createAdminRateLimiter(rpm?: number) {
     }
 
     const now = Date.now();
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-
-    let state = windows.get(ip);
-    if (!state || now >= state.resetAt) {
-      state = { count: 0, resetAt: now + WINDOW_MS };
-      windows.set(ip, state);
-    }
-    state.count += 1;
-
-    if (windows.size > MAX_TRACKED_IPS) {
-      for (const [key, value] of windows) {
-        if (now >= value.resetAt) windows.delete(key);
-      }
-    }
+    const state = windows.hit(rateLimitKey(req.ip ?? req.socket.remoteAddress), now);
 
     res.setHeader('X-RateLimit-Limit', String(limit));
     res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - state.count)));
