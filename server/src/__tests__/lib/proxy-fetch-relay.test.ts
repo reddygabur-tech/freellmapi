@@ -131,6 +131,7 @@ describe('fetch-relay transport', () => {
     const result = await probeProxyUrl('https://draft-relay.example.test/secret', {
       mode: 'fetch-relay',
       targetUrl: 'https://api.provider.test/v1/models',
+      relayToken: 'draft-secret',
     });
 
     expect(result.ok).toBe(true);
@@ -138,7 +139,19 @@ describe('fetch-relay transport', () => {
     const [destination, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
     expect(destination).toBe('https://draft-relay.example.test/secret');
     expect(new Headers(init.headers).get(FETCH_RELAY_TARGET_HEADER)).toBe('https://api.provider.test/v1/models');
-    expect(new Headers(init.headers).get(FETCH_RELAY_AUTH_HEADER)).toBe('Bearer relay-secret');
+    expect(new Headers(init.headers).get(FETCH_RELAY_AUTH_HEADER)).toBe('Bearer draft-secret');
+  });
+
+  it('does not send the saved relay token to a different draft URL', async () => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+
+    await probeProxyUrl('https://draft-relay.example.test/secret', {
+      mode: 'fetch-relay',
+      targetUrl: 'https://api.provider.test/v1/models',
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(new Headers(init.headers).has(FETCH_RELAY_AUTH_HEADER)).toBe(false);
   });
 
   // A forward proxy answers the CONNECT separately from the upstream, so a 401

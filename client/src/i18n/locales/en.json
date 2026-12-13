@@ -736,6 +736,7 @@
     "capEditHint": "Caps reset on the 1st, 00:00 UTC. Leave blank for unlimited.",
     "keyProxyLabel": "Proxy for this key",
     "keyProxyHint": "Leave blank to keep the current setting. Requests made with this key use this proxy instead of the global one; local and LAN addresses still connect directly.",
+    "proxyReauthHint": "Enter your dashboard password to change where provider requests are sent.",
     "keyProxyRemoved": "The proxy is removed when you save, and this key goes back to the global proxy.",
     "keyProxyUndo": "Undo",
     "monthlyUsageLine": "{requests} requests, {tokens} tokens this month",

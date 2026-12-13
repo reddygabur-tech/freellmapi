@@ -164,8 +164,22 @@ describe('editing provider credentials', () => {
     vi.mocked(apiFetch).mockImplementation(async path => path === '/api/keys' ? [] : { success: true })
     mount(<EditKeyDialog apiKey={{ ...key, platform: 'custom', baseUrl: 'https://api.example.com/v1' }} onOpenChange={onOpenChange} />)
     enter('#edit-key-proxy', ' socks5://user:pass@10.0.0.2:1080 ')
+    enter('#edit-key-proxy-password', 'dashboard-pass')
     await submit()
-    expect(apiFetch).toHaveBeenCalledWith('/api/keys/7', { method: 'PATCH', body: JSON.stringify({ proxyUrl: 'socks5://user:pass@10.0.0.2:1080' }) })
+    expect(apiFetch).toHaveBeenCalledWith('/api/keys/7', {
+      method: 'PATCH',
+      body: JSON.stringify({ proxyUrl: 'socks5://user:pass@10.0.0.2:1080' }),
+      headers: { 'x-reauth-password': 'dashboard-pass' },
+    })
+  })
+  it('asks for the dashboard password before sending a new per-key proxy', async () => {
+    mount(<EditKeyDialog apiKey={{ ...key, platform: 'groq' }} onOpenChange={onOpenChange} />)
+    expect(container.querySelector('#edit-key-proxy-password')).toBeNull()
+    enter('#edit-key-proxy', 'http://proxy:8080')
+    expect(container.querySelector('#edit-key-proxy-password')).not.toBeNull()
+    expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true)
+    await submit()
+    expect(apiFetch).not.toHaveBeenCalled()
   })
   it('shows the saved proxy masked and never submits it back', async () => {
     mount(<EditKeyDialog apiKey={{ ...key, platform: 'groq', maskedProxyUrl: 'http://user:***@proxy:8080' }} onOpenChange={onOpenChange} />)

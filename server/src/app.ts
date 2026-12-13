@@ -277,6 +277,18 @@ export function createApp(config?: Config) {
     next();
   });
 
+  // Changing the outbound proxy re-checks the password too (lib/reauth.ts), so a
+  // proxy request that carries one is a password guess like a reveal and gets
+  // the same tight bucket. Requests without a password stay on the broad one.
+  const proxyReauthRateLimiter = createAdminRateLimiter(REVEAL_RATE_LIMIT_RPM);
+  app.use('/api/settings/proxy', (req, res, next) => {
+    if (req.headers['x-reauth-password'] !== undefined) {
+      proxyReauthRateLimiter(req, res, next);
+      return;
+    }
+    next();
+  });
+
   app.use('/api/keys', requireAuth, keysRouter);
   // Per-client key management (#411). Dashboard-session gated like the rest of
   // /api — the profile keys it mints authenticate only the /v1 inference

@@ -1195,7 +1195,7 @@ export async function probeProxyUrl(
       response = await fetchRelayFetch(url, target, {
         method: 'GET',
         signal: AbortSignal.timeout(timeoutMs),
-      }, options.relayToken ?? getFetchRelayToken());
+      }, options.relayToken ?? (url === getProxyUrl() && getProxyMode() === 'fetch-relay' ? getFetchRelayToken() : ''));
     } else {
       const resolved = await resolvePerKeyDispatcher(url);
       if (!resolved) {
