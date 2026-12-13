@@ -1,8 +1,8 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { Agent, fetch as undiciFetch } from 'undici';
-import { classifyIp, assessProviderUrl, assertProviderUrlAllowed, isLoopbackOrPrivateUrl, isLoopbackOrPrivateHostname, resolveCallerSuppliedUrl, pinnedLookup } from '../../lib/url-guard.js';
+import { classifyIp, assessProviderUrl, assertProviderUrlAllowed, isLoopbackOrPrivateUrl, isLoopbackOrPrivateHostname, resolveCallerSuppliedUrl, pinnedLookup, resolveProviderUrl } from '../../lib/url-guard.js';
 
 // SSRF guard for user-supplied custom-provider base URLs (#440). Metadata and
 // link-local targets must never be reachable; loopback/private stay allowed by
@@ -326,5 +326,36 @@ describe('pinnedLookup', () => {
       await agent.close();
       await new Promise<void>(r => server.close(() => r()));
     }
+  });
+});
+
+describe('resolveProviderUrl', () => {
+  it('resolves once and returns the vetted addresses, so a rebound second answer is never used', async () => {
+    const resolve = vi.fn()
+      .mockResolvedValueOnce(['203.0.113.7'])
+      .mockResolvedValue(['169.254.169.254']);
+    const v = await resolveProviderUrl('https://rebind.example/v1', { resolve, blockPrivate: false });
+    expect(v).toEqual({ allowed: true, addresses: ['203.0.113.7'], isIpLiteral: false });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    if (!v.allowed) throw new Error('unreachable');
+    pinnedLookup(v.addresses)('rebind.example', { all: true }, (err, addrs) => {
+      expect(err).toBeNull();
+      expect(addrs).toEqual([{ address: '203.0.113.7', family: 4 }]);
+    });
+  });
+
+  it('refuses when any resolved address is blocked or not an IP', async () => {
+    const r = (...a: string[]) => async () => a;
+    expect(await resolveProviderUrl('https://x.example', { resolve: r('203.0.113.7', '169.254.169.254') }))
+      .toMatchObject({ allowed: false, reason: expect.stringMatching(/metadata/) });
+    expect(await resolveProviderUrl('https://x.example', { resolve: r('not-an-ip') }))
+      .toMatchObject({ allowed: false, reason: expect.stringMatching(/invalid address/) });
+    expect(await resolveProviderUrl('http://10.0.0.5', { blockPrivate: true }))
+      .toMatchObject({ allowed: false });
+  });
+
+  it('marks IP literals so no DNS pinning is needed', async () => {
+    expect(await resolveProviderUrl('http://192.168.1.20:11434/v1', { blockPrivate: false }))
+      .toEqual({ allowed: true, addresses: ['192.168.1.20'], isIpLiteral: true });
   });
 });
