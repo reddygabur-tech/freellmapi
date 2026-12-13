@@ -16,7 +16,7 @@ import { getClientContext } from '../lib/client-context.js';
 import { reserveProviderCredential } from './provider-credential.js';
 import { setCooldown } from './ratelimit.js';
 import { meterCloudflare, roughTokens } from './cloudflare-neurons.js';
-import { proxyFetch } from '../lib/proxy.js';
+import { proxyFetch, withKeyProxy } from '../lib/proxy.js';
 import { bearerAuthHeader } from '../lib/credential.js';
 import { markKeyHealthyFromRequest } from './health.js';
 import { customEndpointKeyIds } from './custom-endpoint.js';
@@ -514,7 +514,7 @@ export async function runEmbeddings(model: string | undefined, inputs: string[],
       tried.add(credential.id);
       const started = Date.now();
       try {
-        const out = await callProvider(row, credential, inputs, dimensions);
+        const out = await withKeyProxy(credential.proxyUrl, () => callProvider(row, credential, inputs, dimensions));
         if (out.vectors.length !== inputs.length || out.vectors.some(v => !Array.isArray(v) || v.length === 0)) {
           throw new EmbeddingsError('upstream returned malformed embeddings', 502);
         }

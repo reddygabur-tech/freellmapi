@@ -6,7 +6,7 @@ import { SILVR_BASE_URL } from '../providers/silvr.js';
 import { parseRetryAfterMs, parseStatedRetryMs } from '../providers/base.js';
 import { RetryHintTracker } from '../lib/retry-hint.js';
 import { getClientContext } from '../lib/client-context.js';
-import { proxyFetch } from '../lib/proxy.js';
+import { proxyFetch, withKeyProxy } from '../lib/proxy.js';
 import { recordMonthlyUsage, secondsUntilNextMonth } from './key-budget.js';
 import { noteBudgetAlerts } from './budget-alerts.js';
 import { reserveProviderCredential, type ReservedProviderCredential } from './provider-credential.js';
@@ -721,8 +721,9 @@ export async function runDecision(body: DecisionRequest | ExtractionRequest, opt
       attempted++;
       const started = Date.now();
       try {
-        const out = extraction ? await extractClairic(credential, body, opts.signal)
-          : await ADAPTERS[row.platform]!(credential, row.model_id, body, opts.signal);
+        const out = await withKeyProxy(credential.proxyUrl, () => extraction
+          ? extractClairic(credential, body, opts.signal)
+          : ADAPTERS[row.platform]!(credential, row.model_id, body, opts.signal));
         logDecision(row, credential.id, 'ok', Date.now() - started, questionCount, out.usage.input_tokens, clientAgent, null);
         // A served decision is evidence the key works, the same as a served
         // chat request (#1493) or search (#1612). Decision routing fires every

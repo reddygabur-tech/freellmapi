@@ -786,7 +786,16 @@ function socksFetch(
         hdrs[k] = v as string;
       }
 
-      resolve(new Response(body, { status, statusText, headers: hdrs }));
+      // 204/205/304 must carry a null body, and Response rejects statuses
+      // outside 200-599; a throw here would escape this callback uncaught.
+      const nullBody = status === 204 || status === 205 || status === 304;
+      if (nullBody) res.resume();
+      try {
+        resolve(new Response(nullBody ? null : body, { status, statusText, headers: hdrs }));
+      } catch (err) {
+        res.destroy();
+        reject(err);
+      }
     });
 
     req.on('error', (err) => reject(err));
