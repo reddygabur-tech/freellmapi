@@ -4,13 +4,14 @@ import { getUnifiedApiKey } from '../db/index.js';
 import { ollamaRouter } from './ollama.js';
 import { proxyRouter } from './proxy.js';
 import { responsesRouter } from './responses.js';
-import { validateUrlToken } from '../services/url-tokens.js';
+import { resolveUrlTokenId } from '../services/url-tokens.js';
 
 export const urlTokenRouter = Router({ mergeParams: true });
 
 urlTokenRouter.use((req: Request, res: Response, next: NextFunction) => {
   const token = String(req.params.token ?? '');
-  if (!validateUrlToken(token)) {
+  const tokenId = resolveUrlTokenId(token);
+  if (tokenId === null) {
     res.status(401).json({
       error: {
         message: 'Invalid or revoked URL token',
@@ -31,6 +32,9 @@ urlTokenRouter.use((req: Request, res: Response, next: NextFunction) => {
   // token was verified; it never appears in the public URL.
   req.headers.authorization = `Bearer ${getUnifiedApiKey()}`;
   (req as Request & { urlTokenAuthenticated?: boolean }).urlTokenAuthenticated = true;
+  // Shared per-caller state (response cache, idempotency, session memory) is
+  // scoped by this id so each token is isolated from the unified key it rides.
+  (req as Request & { urlTokenId?: number }).urlTokenId = tokenId;
   next();
 });
 

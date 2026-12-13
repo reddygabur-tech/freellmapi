@@ -56,21 +56,26 @@ export function revokeUrlToken(id: number): boolean {
   `).run(id).changes > 0;
 }
 
-export function validateUrlToken(token: string): boolean {
+/** The id of an active URL token, or null when it is unknown or revoked. */
+export function resolveUrlTokenId(token: string): number | null {
   if (!token || timingSafeStringEqual(token, getUnifiedApiKey())) {
     if (token) {
       console.warn('[URL tokens] Rejected a raw unified API key in a tokenized URL');
     }
-    return false;
+    return null;
   }
   const hash = hashToken(token);
   const row = getDb().prepare(`
     SELECT id FROM url_tokens
     WHERE token_hash = ? AND revoked_at IS NULL
   `).get(hash) as { id: number } | undefined;
-  if (!row) return false;
+  if (!row) return null;
   getDb().prepare(
     "UPDATE url_tokens SET last_used_at = datetime('now') WHERE id = ?",
   ).run(row.id);
-  return true;
+  return row.id;
+}
+
+export function validateUrlToken(token: string): boolean {
+  return resolveUrlTokenId(token) !== null;
 }

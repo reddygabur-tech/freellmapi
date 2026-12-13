@@ -46,6 +46,14 @@ describe('idempotency', () => {
     }
   });
 
+  it('scopes the key hash by caller so another caller never replays it', () => {
+    const fp = fingerprintFor('groq/llama', 'scoped question');
+    storeIdempotencyResult(hashIdempotencyKey('scoped-key', 'caller-a'), fp, 200, sampleBody('a answer'), 'exec-a');
+    expect(lookupIdempotencyReplay(hashIdempotencyKey('scoped-key', 'caller-a'), fp).kind).toBe('replay');
+    expect(lookupIdempotencyReplay(hashIdempotencyKey('scoped-key', 'caller-b'), fp).kind).toBe('miss');
+    expect(hashIdempotencyKey('scoped-key', 'caller-a')).not.toBe(hashIdempotencyKey('scoped-key'));
+  });
+
   it('miss on an unknown key hash', () => {
     const r = lookupIdempotencyReplay(hashIdempotencyKey('never-stored'), fingerprintFor('m', 'hi'));
     expect(r.kind).toBe('miss');

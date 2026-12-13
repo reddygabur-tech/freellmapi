@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vite
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
-import { getStickyModel, setStickyModel } from '../../routes/proxy.js';
+import { getStickyModel, setStickyModel, getSessionKey, inferenceCallerScope } from '../../routes/proxy.js';
 import { mintDashboardToken } from '../helpers/auth.js';
 
 // Stream turn-integrity (#231 audit): the proxy must deliver agent-usable
@@ -540,5 +540,40 @@ describe('sticky session integrity', () => {
     ];
     expect(getStickyModel(conv2, 'session-abc')).toBe(11);
     expect(getStickyModel(conv2)).toBeUndefined();
+  });
+
+  it('scopes session keys by caller so a reused x-session-id or opener never crosses callers', () => {
+    const scopeA = 'caller-a';
+    const scopeB = 'caller-b';
+    const conv = [
+      { role: 'user' as const, content: 'common opener for scoped sessions' },
+      { role: 'assistant' as const, content: 'hi' },
+      { role: 'user' as const, content: 'next' },
+    ];
+    // Header-keyed and first-message-keyed session keys both carry the scope;
+    // the same key drives sticky routing, context handoff and saved reasoning.
+    expect(getSessionKey(conv, 'shared-sess', undefined, scopeA)).not.toBe(getSessionKey(conv, 'shared-sess', undefined, scopeB));
+    expect(getSessionKey(conv, undefined, undefined, scopeA)).not.toBe(getSessionKey(conv, undefined, undefined, scopeB));
+    expect(getSessionKey(conv, 'shared-sess', 'strategy', scopeA)).toBe(getSessionKey(conv, 'shared-sess', 'strategy', scopeA));
+
+    setStickyModel(conv, 21, 'shared-sess', undefined, scopeA);
+    expect(getStickyModel(conv, 'shared-sess', undefined, scopeA)).toBe(21);
+    expect(getStickyModel(conv, 'shared-sess', undefined, scopeB)).toBeUndefined();
+
+    setStickyModel(conv, 22, undefined, undefined, scopeA);
+    expect(getStickyModel(conv, undefined, undefined, scopeA)).toBe(22);
+    expect(getStickyModel(conv, undefined, undefined, scopeB)).toBeUndefined();
+  });
+
+  it('derives a distinct, stable, hashed caller scope per credential', () => {
+    const req = (extra: Record<string, unknown> = {}) => ({ ...extra }) as any;
+    const unified = inferenceCallerScope(req(), { kind: 'unified', systemPrompt: null });
+    const profile1 = inferenceCallerScope(req(), { kind: 'profile', profileId: 1, name: 'a', systemPrompt: null });
+    const profile2 = inferenceCallerScope(req(), { kind: 'profile', profileId: 2, name: 'b', systemPrompt: null });
+    const token1 = inferenceCallerScope(req({ urlTokenId: 1 }), { kind: 'unified', systemPrompt: null });
+    expect(new Set([unified, profile1, profile2, token1]).size).toBe(4);
+    expect(inferenceCallerScope(req(), { kind: 'profile', profileId: 1, name: 'renamed', systemPrompt: 'x' })).toBe(profile1);
+    expect(unified).toMatch(/^[0-9a-f]{32}$/);
+    expect(unified).not.toContain('unified');
   });
 });

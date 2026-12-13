@@ -77,6 +77,21 @@ function requireInferenceAuth(req: Request, res: Response): ResolvedAuth | null 
   return auth;
 }
 
+/**
+ * Hashed identity of the authenticated inference caller, used to scope every
+ * piece of shared per-request state (response cache, Idempotency-Key replays,
+ * sticky sessions, context handoff, remembered reasoning) so one caller can
+ * never read or steer another's. A URL token carries the injected unified key,
+ * so its token id is checked first and scoped separately from the unified key.
+ */
+export function inferenceCallerScope(req: Request, auth: ResolvedAuth): string {
+  const urlTokenId = (req as Request & { urlTokenId?: number }).urlTokenId;
+  const identity = urlTokenId != null
+    ? `urltoken:${urlTokenId}`
+    : auth.kind === 'profile' ? `profile:${auth.profileId}` : 'unified';
+  return crypto.createHash('sha256').update(`freellm-caller:${identity}`).digest('hex').slice(0, 32);
+}
+
 // Extract the unified API key from an incoming request. Accepts both the
 // OpenAI Bearer, Anthropic x-api-key, and Gemini x-goog-api-key headers.
 // Query credentials remain scoped to the Gemini router.
@@ -277,24 +292,28 @@ export function sessionIdentityMessages(messages: ChatMessage[]): ChatMessage[] 
   return out;
 }
 
-function getSessionKey(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string): string {
+// `callerScope` (inferenceCallerScope) isolates callers that reuse the same
+// x-session-id or opening message; omitted, the key is unscoped as before.
+export function getSessionKey(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string, callerScope?: string): string {
   if (sessionIdHeader) {
-    return strategyKey ? `hdr:${sessionIdHeader}::${strategyKey}` : `hdr:${sessionIdHeader}`;
+    const hdr = callerScope ? `hdr:${callerScope}:${sessionIdHeader}` : `hdr:${sessionIdHeader}`;
+    return strategyKey ? `${hdr}::${strategyKey}` : hdr;
   }
 
   const firstUser = messages.find(m => m.role === 'user');
   if (!firstUser) return '';
   const text = contentToString(firstUser.content ?? '');
   if (!text) return '';
-  const payload = strategyKey ? `${text}::${strategyKey}` : text;
+  const scoped = callerScope ? `${callerScope}::${text}` : text;
+  const payload = strategyKey ? `${scoped}::${strategyKey}` : scoped;
   return crypto.createHash('sha1').update(payload).digest('hex');
 }
 
-export function getStickyModel(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string): number | undefined {
+export function getStickyModel(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string, callerScope?: string): number | undefined {
   const hasAssistant = messages.some(m => m.role === 'assistant');
   if (!hasAssistant) return undefined;
 
-  const key = getSessionKey(messages, sessionIdHeader, strategyKey);
+  const key = getSessionKey(messages, sessionIdHeader, strategyKey, callerScope);
   if (!key) return undefined;
 
   const entry = stickySessionMap.get(key);
@@ -307,8 +326,8 @@ export function getStickyModel(messages: ChatMessage[], sessionIdHeader?: string
   return entry.modelDbId;
 }
 
-export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessionIdHeader?: string, strategyKey?: string) {
-  const key = getSessionKey(messages, sessionIdHeader, strategyKey);
+export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessionIdHeader?: string, strategyKey?: string, callerScope?: string) {
+  const key = getSessionKey(messages, sessionIdHeader, strategyKey, callerScope);
   if (!key) return;
   stickySessionMap.set(key, { modelDbId, lastUsed: Date.now() });
 
@@ -1881,6 +1900,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // their server-enforced system prompt (#411).
   const auth = requireInferenceAuth(req, res);
   if (!auth) return;
+  const callerScope = inferenceCallerScope(req, auth);
 
   // Validate request
   const parsed = chatCompletionSchema.safeParse(req.body);
@@ -2308,6 +2328,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         // effort asks for a different answer, so it must never collide.
         reasoning_effort: samplingParams.reasoning_effort ?? undefined,
         compression: compressionResult.cacheKey,
+        callerScope,
       })
     : null;
   if (cacheKey) {
@@ -2364,7 +2385,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       })
     : null;
   if (idemKey && idemFingerprint) {
-    const keyHash = hashIdempotencyKey(idemKey);
+    const keyHash = hashIdempotencyKey(idemKey, callerScope);
     const claim = lookupIdempotencyReplay(keyHash, idemFingerprint);
     if (claim.kind === 'replay') {
       // Replay consumes NO provider quota — same zero-cost rationale as a
@@ -2406,7 +2427,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // be semantically wrong.
   const isAutoRouted = !requestedModel || isAutoModel(requestedModel);
   const handoffMode = isAutoRouted ? getContextHandoffMode() : ('off' as const);
-  const sessionKey = handoffMode !== 'off' ? getSessionKey(sessionMessages, sessionIdHeader, strategyKey) : '';
+  const sessionKey = handoffMode !== 'off' ? getSessionKey(sessionMessages, sessionIdHeader, strategyKey, callerScope) : '';
   if (handoffMode !== 'off' && sessionKey) {
     recordIncomingMessages(sessionKey, messages);
   }
@@ -2423,7 +2444,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // shared here: two conversations opening with identical text share a key, so
   // the same-model + field-actually-missing gates below are what keep a
   // mis-keyed restore from reaching a payload it does not belong in.
-  const reasoningSessionKey = getSessionKey(sessionMessages, sessionIdHeader, strategyKey);
+  const reasoningSessionKey = getSessionKey(sessionMessages, sessionIdHeader, strategyKey, callerScope);
   // A handoff can only fire when a prior model is on record for this session.
   // Check after recordIncomingMessages, which clears the prior model on a
   // fresh conversation. Stable across the retry loop (the prior model only
@@ -2449,10 +2470,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     // empty tier falls through to plain auto, as on /v1/messages.
     groupChain = aliasTierChain;
     stickyStrategyKey = `tier:${aliasTierChain[0]!.model_db_id}`;
-    const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+    const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey, callerScope);
     preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
   } else if (isAutoModel(requestedModel)) {
-    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey), resolvedChain?.chain);
+    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey, callerScope), resolvedChain?.chain);
   } else if (requestedModel) {
     const db = getDb();
     // Unify ON: a requested id (canonical slug OR any provider's model_id) maps
@@ -2491,7 +2512,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         return;
       }
       stickyStrategyKey = requestedModel;
-      const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+      const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey, callerScope);
       // Only prefer the sticky member if it's actually IN this group — passing a
       // non-member as preferredModelDbId would make routeRequest inject an
       // off-group model and break strict pinning.
@@ -2516,7 +2537,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       }
     }
   } else {
-    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey), resolvedChain?.chain);
+    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey, callerScope), resolvedChain?.chain);
   }
 
   // For analytics: the model id the client pinned, null when auto-routed
@@ -3062,7 +3083,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             });
           }
 
-          setStickyModel(sessionMessages, route.modelDbId, sessionIdHeader, stickyStrategyKey);
+          setStickyModel(sessionMessages, route.modelDbId, sessionIdHeader, stickyStrategyKey, callerScope);
           if (handoffMode !== 'off' && sessionKey) recordSuccessfulModel({ sessionKey, modelKey });
           // #797: remember this turn's thinking trace so the next request from
           // the same session can restore it (clients strip it on replay).
@@ -3270,7 +3291,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         // from (set to the requested model id at the top of the loop). Matches the
         // streaming success path; without it, "prefer last successful provider"
         // is lost for non-streaming group-pinned sessions. (#341 review)
-        setStickyModel(sessionMessages, route.modelDbId, sessionIdHeader, stickyStrategyKey);
+        setStickyModel(sessionMessages, route.modelDbId, sessionIdHeader, stickyStrategyKey, callerScope);
         if (handoffMode !== 'off' && sessionKey) recordSuccessfulModel({ sessionKey, modelKey });
 
         res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
@@ -3303,7 +3324,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           && result.choices?.[0]?.finish_reason !== 'length'
         ) {
           storeIdempotencyResult(
-            hashIdempotencyKey(idemKey),
+            hashIdempotencyKey(idemKey, callerScope),
             idemFingerprint,
             200,
             outboundBody,
