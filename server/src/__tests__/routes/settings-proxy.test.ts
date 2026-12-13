@@ -97,7 +97,7 @@ describe('PUT /api/settings/proxy scheme validation', () => {
   });
 
   it('clears the proxy on an empty string', async () => {
-    const { status, body } = await request(app, 'PUT', '/api/settings/proxy', { proxyUrl: '' }, token);
+    const { status, body } = await request(app, 'PUT', '/api/settings/proxy', { proxyUrl: '', proxyMode: 'forward' }, token);
     expect(status).toBe(200);
     expect(body.proxyUrl).toBe('');
   });
@@ -418,6 +418,18 @@ describe('outbound proxy changes require the dashboard password', () => {
     }, token, null);
 
     expect(status).toBe(403);
+    expect(probes).toEqual([]);
+  });
+
+  it('needs no password for a direct test when no proxy URL is set', async () => {
+    await saveOwnerRelay();
+    const cleared = await request(app, 'PUT', '/api/settings/proxy', { proxyUrl: '', proxyMode: 'forward' }, token);
+    expect(cleared.status).toBe(200);
+    const probes = captureRelayProbes();
+
+    const { status } = await request(app, 'POST', '/api/settings/proxy/test', { proxyMode: 'fetch-relay' }, token, null);
+
+    expect(status).toBe(200);
     expect(probes).toEqual([]);
   });
 

@@ -672,7 +672,7 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
   // only goes to a different URL after the password re-check; otherwise the
   // caller has to type the token for the relay it is testing.
   let relayToken = '';
-  if (mode === 'fetch-relay') {
+  if (mode === 'fetch-relay' && url) {
     const suppliedToken = typeof fetchRelayToken === 'string' ? fetchRelayToken.trim() : '';
     if (suppliedToken) {
       relayToken = suppliedToken;

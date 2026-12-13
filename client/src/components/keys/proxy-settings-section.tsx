@@ -72,10 +72,12 @@ export function ProxySettingsSection() {
   // for it, like key reveal and export. So does testing a new relay URL with
   // the saved relay token instead of a typed one.
   const routeChanged = Boolean(data) && (proxyUrl.trim() !== data?.proxyUrl || proxyMode !== data?.proxyMode)
+  const testUrl = proxyUrl.trim() || data?.proxyUrl
   const testUsesSavedTokenElsewhere = proxyMode === 'fetch-relay'
+    && Boolean(testUrl)
     && !fetchRelayToken.trim()
     && Boolean(data?.fetchRelayTokenConfigured)
-    && ((proxyUrl.trim() || data?.proxyUrl) !== data?.proxyUrl || data?.proxyMode !== 'fetch-relay')
+    && (testUrl !== data?.proxyUrl || data?.proxyMode !== 'fetch-relay')
   const askPassword = !isDesktopApp && (routeChanged || testUsesSavedTokenElsewhere)
   const reauthHeaders = askPassword && password ? { 'x-reauth-password': password } : undefined
 
