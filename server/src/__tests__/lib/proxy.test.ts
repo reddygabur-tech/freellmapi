@@ -225,6 +225,46 @@ describe('proxyFetch dispatcher selection for SOCKS schemes (#630)', () => {
   }
 });
 
+// A bodyless upstream status used to make `new Response(body, ...)` throw
+// inside the http.request callback, outside the returned promise, which
+// crashed the process instead of failing the request.
+describe('SOCKS responses with unusual statuses', () => {
+  function stubStatus(statusCode: number) {
+    return vi.spyOn(https, 'request').mockImplementation(((_opts: any, cb: any) => {
+      const req = new EventEmitter() as any;
+      req.write = () => {};
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter() as any;
+        res.statusCode = statusCode;
+        res.statusMessage = '';
+        res.headers = {};
+        res.destroy = () => {};
+        res.resume = () => {};
+        cb(res);
+        setImmediate(() => res.emit('end'));
+      };
+      return req;
+    }) as any);
+  }
+
+  for (const status of [204, 205, 304]) {
+    it(`resolves a ${status} with a null body`, async () => {
+      applyProxyUrl('socks5://127.0.0.1:1080');
+      stubStatus(status);
+      const res = await proxyFetch('https://api.example.com/v1', { method: 'POST' }, 'cohere');
+      expect(res.status).toBe(status);
+      expect(res.body).toBeNull();
+    });
+  }
+
+  it('rejects, rather than throwing uncaught, on a status Response cannot represent', async () => {
+    applyProxyUrl('socks5://127.0.0.1:1080');
+    stubStatus(199);
+    await expect(proxyFetch('https://api.example.com/v1', { method: 'POST' }, 'cohere')).rejects.toBeInstanceOf(RangeError);
+  });
+});
+
 // #666: the SOCKS fallback hardcoded a 120s socket timeout, so a user with
 // PROVIDER_TIMEOUT_CUSTOM=600000 still lost the request at 120s. The fix only
 // ever RAISES that guard — it never lowers it to the caller's timeout, because
