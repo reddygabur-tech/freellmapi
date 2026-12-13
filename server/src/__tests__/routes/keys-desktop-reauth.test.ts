@@ -4,7 +4,13 @@ import { keysRouter } from '../../routes/keys.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { initDb, getDb } from '../../db/index.js';
 import { mintDashboardToken } from '../helpers/auth.js';
+import { desktopSessionToken, resetDesktopAuthState } from '../../services/auth.js';
 
+// The waiver additionally needs a session the desktop shell minted during this
+// launch (desktopSessionToken: its window over IPC, or a tray nonce). An
+// ordinary session — one another local process or OS user obtained, or one
+// from before this launch — must still re-enter the password even on loopback.
+//
 // #786: the desktop build has no user-set password, so reveal/export skip the
 // re-verification there — but only for a caller on the machine itself. The
 // desktop app can bind 0.0.0.0 (its LAN-access toggle), and a LAN client of that
@@ -14,6 +20,7 @@ import { mintDashboardToken } from '../helpers/auth.js';
 // req.socket.remoteAddress, never req.ip or X-Forwarded-For).
 
 let token: string;
+let plainToken: string;
 
 function appWithRemote(remoteAddr: string): Express {
   const app = express();
@@ -26,13 +33,13 @@ function appWithRemote(remoteAddr: string): Express {
   return app;
 }
 
-async function call(app: Express, path: string, method: 'GET' | 'POST') {
+async function call(app: Express, path: string, method: 'GET' | 'POST', bearer = token) {
   const server = app.listen(0, '127.0.0.1');
   if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()));
   const addr = server.address() as { port: number };
   const res = await fetch(`http://127.0.0.1:${addr.port}${path}`, {
     method,
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${bearer}` },
   });
   const body = await res.json().catch(() => null);
   server.close();
@@ -58,7 +65,9 @@ describe('Desktop re-auth bypass is loopback-only (#786)', () => {
   beforeAll(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
     initDb(':memory:');
-    token = mintDashboardToken();
+    resetDesktopAuthState();
+    plainToken = mintDashboardToken();
+    token = desktopSessionToken();
   });
 
   beforeEach(() => {
@@ -162,5 +171,32 @@ describe('Desktop re-auth bypass is loopback-only (#786)', () => {
     });
     server.close();
     expect(res.status).toBe(403);
+  });
+
+  describe('a session the desktop shell did not mint this launch', () => {
+    it('must re-enter the password to reveal, even on loopback', async () => {
+      process.env.FREEAPI_DESKTOP = '1';
+      const id = await addKey();
+      const { status, body } = await call(appWithRemote('127.0.0.1'), `/api/keys/${id}/reveal`, 'POST', plainToken);
+      expect(status).toBe(403);
+      expect(body.error.type).toBe('authentication_error');
+      expect(body.key).toBeUndefined();
+    });
+
+    it('must re-enter the password to export, even on loopback', async () => {
+      process.env.FREEAPI_DESKTOP = '1';
+      await addKey();
+      const { status, body } = await call(appWithRemote('127.0.0.1'), '/api/keys/export?format=json', 'GET', plainToken);
+      expect(status).toBe(403);
+      expect(body.keys).toBeUndefined();
+    });
+
+    it('loses the waiver once the trusted session is signed out', async () => {
+      const { deleteSession, isDesktopTrustedSession } = await import('../../services/auth.js');
+      const shellToken = desktopSessionToken();
+      expect(isDesktopTrustedSession(shellToken)).toBe(true);
+      deleteSession(shellToken);
+      expect(isDesktopTrustedSession(shellToken)).toBe(false);
+    });
   });
 });

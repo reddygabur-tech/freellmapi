@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { apiFetch, setToken, UNAUTHORIZED_EVENT, type ApiError } from '@/lib/api'
@@ -32,11 +32,37 @@ function desktopSessionBridge(): (() => Promise<string>) | null {
 }
 
 // The same dashboard opened in a normal browser tab on a desktop install has no
-// preload bridge, so the server mints the session instead (#1399). It only
-// does so for a request from this computer, and says so through `desktop` on
-// /api/auth/status; web and Docker installs never set it and keep their login.
-async function browserDesktopSession(): Promise<string> {
-  const res = await apiFetch<{ token: string }>('/api/auth/desktop-session', { method: 'POST' })
+// preload bridge, so the server mints the session instead (#1399) — but only in
+// exchange for the one-time nonce the tray's "Open in Browser" puts in the URL
+// fragment (#desktop-signin=<nonce>). Being on this computer is not enough: any
+// local process could claim that. Web and Docker installs never report
+// `desktop` on /api/auth/status and keep their login.
+const NONCE_PARAM = 'desktop-signin'
+
+// Read the nonce once and strip it from the address bar so it does not linger
+// in history or get bookmarked (it is single-use and short-lived regardless).
+function takeDesktopSignInNonce(): string | null {
+  if (typeof window === 'undefined') return null
+  const hash = window.location.hash.replace(/^#/, '')
+  if (!hash) return null
+  const params = new URLSearchParams(hash)
+  const nonce = params.get(NONCE_PARAM)
+  if (!nonce) return null
+  params.delete(NONCE_PARAM)
+  const rest = params.toString()
+  try {
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ''}`)
+  } catch {
+    // history unavailable — the nonce is single-use anyway.
+  }
+  return nonce
+}
+
+async function browserDesktopSession(nonce: string): Promise<string> {
+  const res = await apiFetch<{ token: string }>('/api/auth/desktop-session', {
+    method: 'POST',
+    body: JSON.stringify({ nonce }),
+  })
   return res.token
 }
 
@@ -477,7 +503,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
   // Desktop self-repair: one attempt at a time, and none after the shell has
   // handed back a session the server still rejects — a broken install shows a
   // message instead of looping.
-  const desktopSession = desktopSessionBridge() ?? (data?.desktop ? browserDesktopSession : null)
+  const [browserNonce] = useState(takeDesktopSignInNonce)
+  const browserSession = useMemo(
+    () => (browserNonce ? () => browserDesktopSession(browserNonce) : null),
+    [browserNonce],
+  )
+  const desktopSession = desktopSessionBridge() ?? (data?.desktop ? browserSession : null)
   const desktopNeedsSession = !!desktopSession && !!data && (data.needsSetup || !data.authenticated)
   const repairing = useRef(false)
   const [repairFailed, setRepairFailed] = useState(false)
