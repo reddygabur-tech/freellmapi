@@ -18,6 +18,18 @@ function safeRegex(source: string, flags = 'i'): RegExp | null {
   }
 }
 
+// Detection only needs a result's shape, so content patterns (including
+// operator-supplied custom ones) see a bounded head and tail of the text.
+export const DETECT_WINDOW_CHARS = 64 * 1024;
+
+export function detectionSample(content: string): string {
+  if (content.length <= DETECT_WINDOW_CHARS * 2) return content;
+  const head = content.slice(0, DETECT_WINDOW_CHARS);
+  const tail = content.slice(-DETECT_WINDOW_CHARS);
+  const headEnd = head.lastIndexOf('\n');
+  return `${headEnd > 0 ? head.slice(0, headEnd) : head}\n${tail.slice(tail.indexOf('\n') + 1)}`;
+}
+
 function matches(rule: ToolFilterRule, content: string, origin?: ToolCallOrigin): boolean {
   if (rule.id === 'fallback') return true;
   const name = origin?.name.toLowerCase();
@@ -183,7 +195,8 @@ const toolFilterEngine: CompressionEngine = {
       const content = textContent(message);
       if (message.role !== 'tool' || content == null || context.frozenMessageIndexes.has(index)) return message;
       const origin = message.tool_call_id ? context.toolCallOrigins.get(message.tool_call_id) : undefined;
-      const rule = rules.find(candidate => matches(candidate, content, origin));
+      const sample = detectionSample(content);
+      const rule = rules.find(candidate => matches(candidate, sample, origin));
       if (!rule) return message;
       const next = applyRule(content, rule, intensity, maxLines, maxChars);
       if (next.length >= content.length) return message;
