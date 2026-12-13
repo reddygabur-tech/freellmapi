@@ -62,6 +62,17 @@ describe('toolfilter detection ReDoS guard', () => {
     expect(performance.now() - started).toBeLessThan(500 * slack);
   });
 
+  it('stays fast on runs of non-newline line terminators', () => {
+    const started = performance.now();
+    for (const terminator of ['\r', '\u2028', '\u2029']) {
+      const content = `x${terminator.repeat(500_000)}y`;
+      for (const id of ['json-dump', 'cargo', 'stack-trace', 'search']) {
+        expect(detector(id).test(content)).toBe(false);
+      }
+    }
+    expect(performance.now() - started).toBeLessThan(500 * slack);
+  });
+
   it('keeps the rewritten detectors linear on whole inputs', () => {
     const bracketLines = Array.from({ length: 200_000 }, (_, i) => `{${i}`).join('\n');
     const blank = '\n'.repeat(1_000_000);
@@ -101,5 +112,8 @@ describe('toolfilter detection ReDoS guard', () => {
     expect(detector('stack-trace').test('\n\n  at Object.run')).toBe(true);
     const traceback = ['Traceback (most recent call last)', ...Array.from({ length: 300 }, () => '  processing step')].join('\n');
     expect(detected(traceback)).toBe('stack-trace');
+
+    expect(detector('search').test('src/app.ts:12:  const x = 1;')).toBe(true);
+    expect(detector('search').test('src/app.ts:12:\r\nlib/b.ts:3:')).toBe(true);
   });
 });

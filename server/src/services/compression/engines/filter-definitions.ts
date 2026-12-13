@@ -28,8 +28,8 @@ const common = {
   headTail: true,
 };
 
-// Leading `[^\S\n]*` (not `\s*`) keeps multiline `^` from rescanning
-// across newlines, which is quadratic on long blank or bracket-heavy output.
+// Leading `[^\S\r\n\u2028\u2029]*` (not `\s*`) keeps multiline `^` from
+// rescanning across line terminators, which is quadratic on long blank or bracket-heavy output.
 export const BUILTIN_FILTERS: ToolFilterRule[] = [
   { ...common, id: 'git-status', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['^On branch ', '^Changes (?:not staged|to be committed):'] }, dropLines: [{ pattern: '^\\s*\\(use "git .+" to .+\\)\\s*$' }] },
   { ...common, id: 'git-log', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['^(?:commit [0-9a-f]{7,40}|[0-9a-f]{7,40} )'] }, dropLines: [{ pattern: '^Author:\\s' }, { pattern: '^Date:\\s' }] },
@@ -38,16 +38,16 @@ export const BUILTIN_FILTERS: ToolFilterRule[] = [
   { ...common, id: 'vitest-jest', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['(?:vitest|jest|Test Files|Tests:)'] }, dropLines: [{ pattern: '^\\s*[✓✔]\\s.*\\([\\d.]+m?s\\)\\s*$' }] },
   { ...common, id: 'pytest', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['(?:pytest|test session starts|short test summary info)'] }, dropLines: [{ pattern: '^collecting \\.+' }] },
   { ...common, id: 'go-test', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['^(?:ok|\\?)\\s+\\S+\\s+[\\d.]+s$', '^--- (?:PASS|FAIL):'] }, dropLines: [{ pattern: '^=== RUN\\s' }] },
-  { ...common, id: 'cargo', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['^[^\\S\\n]*(?:Compiling|Checking|Finished)\\s', 'running \\d+ tests'] }, dropLines: [{ pattern: '^\\s*(?:Compiling|Checking)\\s' }] },
+  { ...common, id: 'cargo', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['^[^\\S\\r\\n\\u2028\\u2029]*(?:Compiling|Checking|Finished)\\s', 'running \\d+ tests'] }, dropLines: [{ pattern: '^\\s*(?:Compiling|Checking)\\s' }] },
   { ...common, id: 'tsc', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['error TS\\d+:', 'Found \\d+ errors?'] }, dropLines: [] },
   { ...common, id: 'lint', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['(?:eslint|biome|problems? \\()'] }, dropLines: [{ pattern: '^\\s*ℹ\\s' }] },
   { ...common, id: 'build', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['(?:vite|webpack|built in|modules transformed)'] }, dropLines: [{ pattern: '^transforming\\.\\.\\.' }, { pattern: '^rendering chunks\\.\\.\\.' }] },
   { ...common, id: 'docker', detect: { toolNames: ['bash', 'shell', 'run_command'], content: ['^#\\d+ \\[', '^CONTAINER ID\\s'] }, dropLines: [{ pattern: '^#\\d+ (?:CACHED|DONE)' }] },
   { ...common, id: 'file-list', detect: { toolNames: ['bash', 'shell', 'run_command', 'glob', 'list_files'], content: ['^(?:\\.?\\.?\\/)?[\\w.-]+\\/(?:[\\w.-]+\\/)*[\\w.-]+$'] }, dropLines: [] },
-  { ...common, id: 'search', detect: { toolNames: ['grep', 'rg', 'search', 'bash', 'shell', 'run_command'], content: ['^[^\\n:]+:\\d+:'] }, dropLines: [] },
+  { ...common, id: 'search', detect: { toolNames: ['grep', 'rg', 'search', 'bash', 'shell', 'run_command'], content: ['^[^\\r\\n\\u2028\\u2029:]+:\\d+:'] }, dropLines: [] },
   // Anchored to input start; the atomic lookahead finds the first opening
   // line once, so the closing-bracket scan runs once instead of per line.
-  { ...common, id: 'json-dump', detect: { toolNames: [], content: ['(?<![\\s\\S])(?=([\\s\\S]*?^[^\\S\\n]*[\\[{]))\\1[\\s\\S]*[\\]}]\\s*$'] }, dropLines: [] },
-  { ...common, id: 'stack-trace', detect: { toolNames: [], content: ['(?:Traceback \\(most recent call last\\)|^[^\\S\\n]*at\\s+\\S+)'] }, dropLines: [], headTail: false },
+  { ...common, id: 'json-dump', detect: { toolNames: [], content: ['(?<![\\s\\S])(?=([\\s\\S]*?^[^\\S\\r\\n\\u2028\\u2029]*[\\[{]))\\1[\\s\\S]*[\\]}]\\s*$'] }, dropLines: [] },
+  { ...common, id: 'stack-trace', detect: { toolNames: [], content: ['(?:Traceback \\(most recent call last\\)|^[^\\S\\r\\n\\u2028\\u2029]*at\\s+\\S+)'] }, dropLines: [], headTail: false },
   { ...common, id: 'fallback', detect: { toolNames: [], content: [] }, dropLines: [] },
 ].map(rule => filterRuleSchema.parse(rule));
