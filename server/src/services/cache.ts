@@ -193,6 +193,9 @@ export interface CacheKeyInput {
   // mode/config fingerprint so a settings change cannot replay an answer
   // produced from a different compressed prompt shape.
   compression?: unknown;
+  // Hashed identity of the authenticated caller (unified key, client profile
+  // or URL token). Different callers never share a cached answer.
+  callerScope?: string;
 }
 
 function normModel(model: string | undefined): string {
@@ -203,7 +206,8 @@ function normModel(model: string | undefined): string {
 
 export function computeCacheKey(input: CacheKeyInput): string {
   const canonical = stableStringify({
-    v: 4, // explicit-but-default-valued sampling params dropped from the key
+    v: 5, // caller-scoped: entries are never shared across API keys/profiles/tokens
+    caller: input.callerScope,
     model: normModel(input.model),
     messages: input.messages,
     temperature: input.temperature,

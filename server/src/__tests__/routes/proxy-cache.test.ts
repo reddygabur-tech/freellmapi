@@ -146,6 +146,74 @@ describe('Response cache (proxy integration)', () => {
     expect(counter.calls).toBe(1);
   });
 
+  // Cross-caller isolation: the cache and Idempotency-Key store are scoped by
+  // the authenticated caller (unified key / client profile / URL token).
+  async function profileKey(name: string): Promise<string> {
+    const created = await request(app, 'POST', '/api/client-profiles', { name: `${name}-${Date.now()}-${Math.random()}` });
+    expect(created.status).toBe(201);
+    return created.body.key as string;
+  }
+
+  it('never serves one client profile a reply cached for another', async () => {
+    const counter = mockGroq('private answer');
+    const alice = { Authorization: `Bearer ${await profileKey('alice')}` };
+    const mallory = { Authorization: `Bearer ${await profileKey('mallory')}` };
+
+    const first = await chat({}, alice);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('x-freellm-cache')).toBe('MISS');
+    // Same caller still hits its own entry.
+    const again = await chat({}, alice);
+    expect(again.headers.get('x-freellm-cache')).toBe('HIT');
+    expect(counter.calls).toBe(1);
+
+    const other = await chat({}, mallory);
+    expect(other.status).toBe(200);
+    expect(other.headers.get('x-freellm-cache')).toBe('MISS');
+    expect(counter.calls).toBe(2);
+
+    const unified = await chat();
+    expect(unified.headers.get('x-freellm-cache')).toBe('MISS');
+    expect(counter.calls).toBe(3);
+  });
+
+  it('keeps a URL token apart from the unified key it rides on', async () => {
+    getDb().prepare('DELETE FROM url_tokens').run();
+    const counter = mockGroq('unified-only answer');
+    const minted = await request(app, 'POST', '/api/settings/url-tokens', { label: 'phone' });
+    expect(minted.status).toBe(201);
+
+    const unified = await chat();
+    expect(unified.headers.get('x-freellm-cache')).toBe('MISS');
+
+    const viaToken = await request(app, 'POST', `/v1/t/${minted.body.token}/chat/completions`, {
+      model: 'auto',
+      messages: [{ role: 'user', content: 'what is 2+2?' }],
+    });
+    expect(viaToken.status).toBe(200);
+    expect(viaToken.headers.get('x-freellm-cache')).toBe('MISS');
+    expect(counter.calls).toBe(2);
+  });
+
+  it('never replays one caller\'s Idempotency-Key result to another caller', async () => {
+    getDb().prepare('DELETE FROM idempotency_claims').run();
+    const counter = mockGroq('idempotent answer');
+    const alice = { Authorization: `Bearer ${await profileKey('idem-alice')}` };
+    const mallory = { Authorization: `Bearer ${await profileKey('idem-mallory')}` };
+    const idem = { 'Idempotency-Key': 'shared-guessable-key', 'X-FreeLLM-Cache': 'off' };
+
+    const first = await chat({}, { ...alice, ...idem });
+    expect(first.status).toBe(200);
+    const replay = await chat({}, { ...alice, ...idem });
+    expect(replay.headers.get('x-routed-via')).toBe('idempotency');
+    expect(counter.calls).toBe(1);
+
+    const other = await chat({}, { ...mallory, ...idem });
+    expect(other.status).toBe(200);
+    expect(other.headers.get('x-routed-via')).not.toBe('idempotency');
+    expect(counter.calls).toBe(2);
+  });
+
   it('serves an identical second request from cache without calling the provider', async () => {
     const counter = mockGroq('the answer is four');
 

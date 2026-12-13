@@ -83,6 +83,14 @@ describe('response cache', () => {
         .toBe(computeCacheKey({ model: 'auto', messages }));
     });
 
+    it('changes with the caller scope and is stable within one caller', () => {
+      const messages = [msg('user', 'hello')];
+      expect(computeCacheKey({ model: 'auto', messages, callerScope: 'a' }))
+        .toBe(computeCacheKey({ model: 'auto', messages, callerScope: 'a' }));
+      expect(computeCacheKey({ model: 'auto', messages, callerScope: 'a' }))
+        .not.toBe(computeCacheKey({ model: 'auto', messages, callerScope: 'b' }));
+    });
+
     it('changes when the prompt changes', () => {
       expect(computeCacheKey({ model: 'auto', messages: [msg('user', 'a')] }))
         .not.toBe(computeCacheKey({ model: 'auto', messages: [msg('user', 'b')] }));

@@ -43,8 +43,11 @@ export function idempotencyTtlMs(): number {
 
 // ── Key / fingerprint helpers ──
 
-export function hashIdempotencyKey(key: string): string {
-  return crypto.createHash('sha256').update(key).digest('hex');
+// `callerScope` (see inferenceCallerScope in routes/proxy.ts) keeps one
+// caller's Idempotency-Key from ever matching another caller's stored reply.
+export function hashIdempotencyKey(key: string, callerScope?: string): string {
+  const payload = callerScope ? `${callerScope}\u0000${key}` : key;
+  return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
 /** Canonical fingerprint of the request content that produced a response. */
