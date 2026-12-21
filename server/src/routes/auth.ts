@@ -14,6 +14,7 @@ import {
   accountEmail,
   normalizeEmail,
   desktopSessionToken,
+  consumeDesktopSignInNonce,
   recordReauthFailure,
   clearReauthFailures,
 } from '../services/auth.js';
@@ -123,13 +124,15 @@ const isLocalRemote = (req: Request): boolean => isTrustedLocalRequest(req);
 
 // ── Desktop sign-in (#1399) ───────────────────────────────────────────────
 // The desktop app's account is a hidden machine user with a random password
-// nobody knows. Its own window gets sessions over IPC, but the same dashboard
-// opened in a normal browser tab (the tray's "Open in browser", a bookmark,
-// http://127.0.0.1:31415) used to land on a Sign In form nobody could pass.
-// On a desktop install, a request from this machine gets the session the
-// window would have got, so the form never shows.
+// nobody knows. Its own window gets sessions over IPC. The same dashboard
+// opened in a normal browser tab gets one only through the tray's "Open in
+// Browser", which opens the dashboard with a one-time nonce in the URL
+// fragment; the tab trades that nonce here, once.
 //
-// Guards, all required:
+// Being on loopback is NOT enough on its own: any local process or another OS
+// user on the same machine can connect to 127.0.0.1 with a plain HTTP client
+// and satisfy every header check below. The nonce is the credential; the
+// locality checks stay as defence in depth:
 //  - FREEAPI_DESKTOP=1: only the desktop embedder sets it; web/Docker installs
 //    keep their login.
 //  - isLocalRemote: a loopback socket with no remote forwarded hop, so LAN
@@ -157,8 +160,8 @@ authRouter.get('/status', (req: Request, res: Response) => {
 });
 
 authRouter.post('/desktop-session', (req: Request, res: Response) => {
-  if (!desktopSignInAllowed(req)) {
-    res.status(403).json({ error: { message: 'Desktop sign-in is only available on this computer.', type: 'desktop_signin_forbidden' } });
+  if (!desktopSignInAllowed(req) || !consumeDesktopSignInNonce(req.body?.nonce)) {
+    res.status(403).json({ error: { message: 'Desktop sign-in is only available from the FreeLLMAPI app on this computer.', type: 'desktop_signin_forbidden' } });
     return;
   }
   res.json({ token: desktopSessionToken() });
